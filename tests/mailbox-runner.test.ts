@@ -2,14 +2,15 @@
 // run for real against a throwaway database and only the SMTP send is stubbed, recording
 // what it was handed. Each setting is checked both ways: left alone the runner does what
 // it always did, and set it does the new thing.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "@/lib/db";
 
-const smtp = vi.hoisted(() => ({ sent: [] as Array<{ from: string; to: string; subject: string; body: string }>, fail: null as null | Error }));
+const smtp = vi.hoisted(() => ({ sent: [] as Array<{ from: string; to: string; subject: string; body: string }>, fail: null as null | Error, order: [] as string[] }));
 vi.mock("@/lib/email/sender", () => ({
   sendEmail: async (account: { from_email: string }, to: string, subject: string, body: string, options: { messageId: string }) => {
     if (smtp.fail) throw smtp.fail;
     smtp.sent.push({ from: account.from_email, to, subject, body });
+    smtp.order.push("email");
     return { messageId: options.messageId };
   },
 }));
@@ -24,6 +25,7 @@ vi.mock("@/lib/linkedin/enrich", () => ({ enrichProfile: vi.fn(async () => true)
 vi.mock("@/lib/linkedin/sync-accepted", () => ({ shouldSyncAccepted: vi.fn(() => false), syncAcceptedConnections: vi.fn() }));
 
 import { tick } from "@/lib/linkedin/runner";
+import { visitProfile } from "@/lib/linkedin/visit";
 import { markConnected } from "@/lib/email/connection";
 
 const db = () => getDb();
@@ -69,6 +71,7 @@ const track = (target: string) => db().prepare("SELECT state, current_step, erro
 beforeEach(() => {
   db().prepare("UPDATE runs SET status = 'completed' WHERE status = 'running'").run();
   smtp.sent.length = 0;
+  smtp.order.length = 0;
   smtp.fail = null;
 });
 
@@ -180,5 +183,55 @@ describe("a mailbox whose sign-in the server refuses", () => {
     smtp.fail = Object.assign(new Error("Message rejected: mailbox unavailable"), { code: "EENVELOPE", responseCode: 550 });
     await tick(getDb(), { pace: false });
     expect(db().prepare("SELECT disconnected_at FROM email_accounts WHERE id = ?").get(c.mailbox)).toEqual({ disconnected_at: null });
+  });
+});
+
+describe("email is not held up by a LinkedIn backlog", () => {
+  it("sends the email that is due before the LinkedIn steps that were due earlier", async () => {
+    // Steps run one after another, and a LinkedIn step drives a browser and is followed by a
+    // human-like pause. Oldest-due-first put every email behind however many LinkedIn steps
+    // had piled up, and the tick's time ran out before it reached them.
+    const c = campaign({ contacts: 1, steps: [{}] });
+    const n = c.workflow.split("-").pop();
+    db().prepare("INSERT INTO workflow_steps (id, workflow_id, step_order, track, step_type, delay_seconds) VALUES (?, ?, 1, 'linkedin', 'visit', 0)").run(`mbr-visit-${n}`, c.workflow);
+    for (let i = 0; i < 3; i++) {
+      const target = `mbr-li-target-${n}-${i}`;
+      db().prepare("INSERT INTO targets (id, workspace_id, full_name, first_name, linkedin_url) VALUES (?, ?, 'Vic Visit', 'Vic', ?)").run(target, c.ws, `https://www.linkedin.com/in/mbr-visit-${n}-${i}/`);
+      db().prepare("INSERT INTO run_profiles (id, run_id, target_id) VALUES (?, ?, ?)").run(`${target}-rp`, c.run, target);
+      db().prepare("INSERT INTO run_profile_tracks (id, run_profile_id, track, state, current_step, next_step_at) VALUES (?, ?, 'linkedin', 'in_progress', 0, datetime('now', '-3 hours'))").run(`${target}-rt`, `${target}-rp`);
+    }
+    db().prepare("UPDATE run_profile_tracks SET next_step_at = datetime('now', '-1 hour') WHERE track = 'email' AND run_profile_id = ?").run(`${c.targets[0]}-rp`);
+    vi.mocked(visitProfile).mockImplementation(async () => { smtp.order.push("visit"); });
+    await tick(getDb(), { pace: false });
+    expect(smtp.order.filter((step) => step === "email")).toHaveLength(1);
+    expect(smtp.order[0]).toBe("email");
+  });
+});
+
+describe("how many contacts a mailbox is given to send", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const started = (run: string) => (db().prepare("SELECT COUNT(*) c FROM run_profile_tracks rt JOIN run_profiles rp ON rp.id = rt.run_profile_id WHERE rp.run_id = ? AND rt.track = 'email' AND rt.state = 'in_progress'").get(run) as { c: number }).c;
+  const waiting = (targets: string[]) => { for (const target of targets) db().prepare("UPDATE run_profile_tracks SET state = 'pending' WHERE run_profile_id = ?").run(`${target}-rp`); };
+  const sendsFrom9To18 = { daily_email_limit: 3, active_hours_start: 9, active_hours_end: 18, working_days: "1,2,3,4,5,6,7" };
+
+  it("stops at the limit when the mailbox's day is over, not a full limit on every pass of the evening", async () => {
+    // After the window closes, new contacts are given a slot tomorrow. They were counted
+    // against "today" by the clock's date, so none of them counted until the date changed,
+    // and every pass of the evening started another limit's worth.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-01-01T20:00:00Z"));
+    const c = campaign({ contacts: 20, mailbox: sendsFrom9To18 });
+    waiting(c.targets);
+    for (let pass = 0; pass < 4; pass++) await tick(getDb(), { pace: false });
+    expect(started(c.run)).toBe(3);
+  });
+
+  it("stops at the limit during the day too", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-01-01T10:00:00Z"));
+    const c = campaign({ contacts: 20, mailbox: sendsFrom9To18 });
+    waiting(c.targets);
+    for (let pass = 0; pass < 4; pass++) await tick(getDb(), { pace: false });
+    expect(started(c.run)).toBe(3);
   });
 });

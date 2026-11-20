@@ -182,6 +182,43 @@ function emailPaceGate(
   return readyAt > Date.now() ? new Date(readyAt).toISOString() : null;
 }
 
+/**
+ * How many more contacts may be started on this mailbox now: what it may send on the day
+ * they will be given a slot, less what is already waiting for that day.
+ *
+ * The day is the MAILBOX's, and so is where the new slots land. Enrolment gives a slot in
+ * what is left of today's window, or in tomorrow's once today's is closing (see
+ * spreadEnrollBatch). What was waiting used to be counted by the server's UTC date, so in
+ * the evening, after the window and before UTC midnight, the contacts just given tomorrow's
+ * slots did not count against anything and every pass started another limit's worth: 432
+ * contacts for email in a day on 87 of capacity. Everything due up to the end of that day
+ * counts, backlog included, since it will all try to send on it.
+ */
+export function emailEnrollmentRoom(db: ReturnType<typeof getDb>, emailAccountId: string, mailbox: EmailAccountLimits, sentToday: number, now: Date = new Date()): number {
+  const tz = mailbox.timezone || "UTC";
+  const end = mailbox.active_hours_end ?? 18;
+  const { hour, minute } = getLocalParts(tz, now);
+  const closing = hour + minute / 60 >= end - 0.25;
+  const today = localDayBoundsUtc(tz, now);
+  let day = today;
+  let limit = effectiveEmailLimit(mailbox, now);
+  let sent = sentToday;
+  if (closing) {
+    // Local noon tomorrow is a safe place to read tomorrow's date from, across a DST change.
+    const tomorrow = new Date(Date.parse(`${today.end.replace(" ", "T")}Z`) + 12 * 3_600_000);
+    day = localDayBoundsUtc(tz, tomorrow);
+    limit = effectiveEmailLimit(mailbox, tomorrow);
+    sent = 0;
+  }
+  const waiting = (db.prepare(
+    `SELECT COUNT(*) AS c FROM run_profile_tracks rt
+     JOIN run_profiles rp ON rp.id = rt.run_profile_id
+     WHERE rp.email_account_id = ? AND rt.track = 'email' AND rt.state = 'in_progress' AND rt.hold IS NULL
+       AND (rt.next_step_at IS NULL OR datetime(rt.next_step_at) < ?)`
+  ).get(emailAccountId, day.end) as { c: number }).c;
+  return Math.max(0, limit - sent - waiting);
+}
+
 function getLocalParts(tz: string, date = new Date()): { hour: number; minute: number; isoWeekday: number } {
   const safeZone = (() => { try { Intl.DateTimeFormat(undefined, { timeZone: tz }); return tz; } catch { return "UTC"; } })();
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -2300,15 +2337,7 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
         enrolledEmailPairs.add(emailKey);
         const emailLimits = emailAccountLimitsMap.get(emailAccId);
         if (emailLimits) {
-          const effectiveLimit = effectiveEmailLimit(emailLimits);
-          const emailsLeft = Math.max(0, effectiveLimit - (emailsSentToday.get(emailAccId) ?? 0));
-          const emailScheduledToday = (db.prepare(
-            `SELECT COUNT(*) as c FROM run_profile_tracks rt
-             JOIN run_profiles rp ON rp.id = rt.run_profile_id
-             WHERE rp.email_account_id = ? AND rt.track = 'email' AND rt.state = 'in_progress'
-             AND date(datetime(rt.next_step_at)) = date('now')`
-          ).get(emailAccId) as { c: number }).c;
-          const emailSlotsLeft = Math.max(0, emailsLeft - emailScheduledToday);
+          const emailSlotsLeft = emailEnrollmentRoom(db, emailAccId, emailLimits, emailsSentToday.get(emailAccId) ?? 0);
           if (emailSlotsLeft > 0) {
             const pendingEmail = db.prepare(
               `SELECT rt.id, rt.run_profile_id, rt.track FROM run_profile_tracks rt
@@ -2480,11 +2509,24 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
   // Playwright step is still driving the browser — two ticks on one LinkedIn session, which
   // is the single thing this loop is serialised to prevent. Ending cooperatively between
   // profiles keeps that invariant: whatever is left stays due and is picked up next tick.
+  //
+  // What does not open the LinkedIn browser (an email, a wait) goes FIRST. The queue was
+  // oldest-due-first with a pause of up to 20s after every step, so a day's backlog of
+  // LinkedIn visits let the tick finish about 33 steps in its 8 minutes, and an email due
+  // behind them was never reached: mailboxes with room to send sat idle while their
+  // contacts waited in the queue. An email takes seconds and drives no browser, so running
+  // it first cannot disturb the one-tick-per-LinkedIn-session rule above.
+  const usesBrowser = new Map<string, boolean>();
+  for (const tr of toExecute) {
+    const due = getSteps(tr.workflow_id, tr.track)[tr.current_step];
+    usesBrowser.set(tr.id, Boolean(due && needsLinkedinSession(due, tr)));
+  }
+  const queue = [...toExecute.filter((tr) => !usesBrowser.get(tr.id)), ...toExecute.filter((tr) => usesBrowser.get(tr.id))];
   const tickDeadline = Date.now() + TICK_SOFT_BUDGET_MS;
   let executed = 0;
-  for (const tr of toExecute) {
+  for (const tr of queue) {
     if (Date.now() > tickDeadline) {
-      console.log(`[runner] Tick soft budget reached — ${executed}/${toExecute.length} profiles done, remainder stays due`);
+      console.log(`[runner] Tick soft budget reached — ${executed}/${queue.length} profiles done, remainder stays due`);
       break;
     }
     const steps = getSteps(tr.workflow_id, tr.track);
@@ -2529,7 +2571,8 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
     // runner that is working hard through a backlog.
     executed += 1;
     heartbeat(db, stillActive);
-    if (opts.pace !== false) await randomDelay(PROFILE_DELAY_MIN, PROFILE_DELAY_MAX);
+    // The pause is there to look human to LinkedIn; a step that never touched it needs none.
+    if (opts.pace !== false && usesBrowser.get(tr.id)) await randomDelay(PROFILE_DELAY_MIN, PROFILE_DELAY_MAX);
   }
 }
 
