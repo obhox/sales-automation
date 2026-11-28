@@ -11,9 +11,11 @@ import { requireWorkspace, recordAudit } from "@/lib/workspace";
  *
  *   GET  → { campaign, settings, options, members }
  *        settings: name, description, owner_id, send_in_recipient_tz, ab_auto_promote, spam_filter (inherit|off|flag|remove), spam_filter_default,
+ *        email_priority (inherit|0-100), email_priority_default,
  *        setup (exclusions, LinkedIn accounts and rotation, mailboxes), tracking (opens
  *        and clicks for each email), run (the run in flight and how many are part-way through)
  *   PUT  { name?, description?, owner_id?, send_in_recipient_tz?, ab_auto_promote?, spam_filter?, spam_filter_default? (admin),
+ *          email_priority?, email_priority_default? (admin),
  *          setup?: { exclude?, account_ids?, rotation?, email_account_ids?, overlap? },
  *          tracking?: [{ step_id, opens, clicks }] }
  *        → the same, plus `pool` when the LinkedIn accounts of a run in flight changed
@@ -41,6 +43,7 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
     if (!mayChange(ctx.role, change, current.run?.in_flight ?? 0)) return res.status(403).json({ error: "Contacts are part-way through this campaign, so changing how it sends needs a manager" });
     // The default every campaign follows is the workspace's, not this campaign's.
     if (change.spam_filter_default !== undefined && !roleAtLeast(ctx.role, "admin")) return res.status(403).json({ error: "Only an admin changes the workspace's spam filter default", required_role: "admin" });
+    if (change.email_priority_default !== undefined && !roleAtLeast(ctx.role, "admin")) return res.status(403).json({ error: "Only an admin changes the workspace's sending priority default", required_role: "admin" });
     const problem = settingsProblem(db, ctx.workspaceId, id, change);
     if (problem) return res.status(400).json({ error: problem });
     pool = saveSettings(db, ctx.workspaceId, id, change).pool;

@@ -47,6 +47,7 @@ import { EMAIL_TAGS, renderOutreachTemplate, senderOf, type OutreachSender } fro
 import { seededPick } from "@/lib/outreach/seed";
 import { aiContextOf, campaignContextText, withCampaignTone, withTriggers } from "@/lib/campaigns/context";
 import { applySpamFilter, spamLogLine, spamModeOf } from "@/lib/campaigns/spam-filter";
+import { emailPriorityOf, splitDailyAllowance } from "@/lib/campaigns/priority";
 import { releaseSuperseded } from "@/lib/outreach/launch";
 import { autoPromoteWhenDue } from "@/lib/campaigns/auto-promote";
 import { loadTargetCustomValues } from "@/lib/outreach/custom-values";
@@ -221,6 +222,78 @@ export function emailEnrollmentRoom(db: ReturnType<typeof getDb>, emailAccountId
        AND (rt.next_step_at IS NULL OR datetime(rt.next_step_at) < ?)`
   ).get(emailAccountId, day.end) as { c: number }).c;
   return Math.max(0, limit - sent - waiting);
+}
+
+/**
+ * Whether this campaign has a contact of the given kind — still on its first email, or
+ * already past it — that could want a slot on this mailbox before `dayEndUtc`. A pending
+ * contact not yet enrolled counts as first-email demand, since enrolling is what gives it
+ * one.
+ *
+ * The split in lib/campaigns/priority.ts only holds room back from one kind for the
+ * other's sake when the other kind actually has somewhere to spend it today — a campaign
+ * sending only first emails (nobody has reached a follow-up yet) or only follow-ups
+ * (nothing new is being enrolled) keeps the whole day; reserving a share for a kind with
+ * nothing due would just leave the mailbox under-used.
+ */
+function emailTypeHasDemand(db: ReturnType<typeof getDb>, emailAccountId: string, workflowId: string, dayEndUtc: string, wantFirst: boolean): boolean {
+  const states = wantFirst ? "('pending','in_progress')" : "('in_progress')";
+  const stepCond = wantFirst ? "rt.current_step = 0" : "rt.current_step > 0";
+  return Boolean(db.prepare(
+    `SELECT 1 FROM run_profile_tracks rt
+     JOIN run_profiles rp ON rp.id = rt.run_profile_id
+     JOIN runs r ON r.id = rp.run_id
+     WHERE rp.email_account_id = ? AND r.workflow_id = ? AND rt.track = 'email' AND rt.state IN ${states} AND rt.hold IS NULL
+       AND ${stepCond}
+       AND (rt.next_step_at IS NULL OR datetime(rt.next_step_at) < ?)
+     LIMIT 1`
+  ).get(emailAccountId, workflowId, dayEndUtc));
+}
+
+/**
+ * How many more NEW contacts a campaign may start on this mailbox now, holding to its own
+ * share of the day (see lib/campaigns/priority.ts). Enrolling always draws on the FIRST
+ * half of the split: a contact just given its first slot. Mirrors emailEnrollmentRoom's day
+ * and rollover arithmetic exactly, since both have to agree on which day a slot lands in.
+ * Infinity (a no-op against Math.min) when nothing on the follow-up side could use the room
+ * being held back for it.
+ */
+function firstEmailEnrollmentRoom(
+  db: ReturnType<typeof getDb>,
+  emailAccountId: string,
+  workflowId: string,
+  mailbox: EmailAccountLimits,
+  firstSentToday: number,
+  firstSharePercent: number,
+  now: Date = new Date(),
+): number {
+  const tz = mailbox.timezone || "UTC";
+  const end = mailbox.active_hours_end ?? 18;
+  const { hour, minute } = getLocalParts(tz, now);
+  const closing = hour + minute / 60 >= end - 0.25;
+  const today = localDayBoundsUtc(tz, now);
+  let day = today;
+  let limit = effectiveEmailLimit(mailbox, now);
+  let sent = firstSentToday;
+  if (closing) {
+    const tomorrow = new Date(Date.parse(`${today.end.replace(" ", "T")}Z`) + 12 * 3_600_000);
+    day = localDayBoundsUtc(tz, tomorrow);
+    limit = effectiveEmailLimit(mailbox, tomorrow);
+    sent = 0;
+  }
+  if (!emailTypeHasDemand(db, emailAccountId, workflowId, day.end, false)) return Number.POSITIVE_INFINITY;
+  const firstCap = splitDailyAllowance(limit, firstSharePercent).first;
+  // Only a contact still waiting on its very first email draws on this half of the split —
+  // one further along is a follow-up, and belongs to the other half.
+  const waiting = (db.prepare(
+    `SELECT COUNT(*) AS c FROM run_profile_tracks rt
+     JOIN run_profiles rp ON rp.id = rt.run_profile_id
+     JOIN runs r ON r.id = rp.run_id
+     WHERE rp.email_account_id = ? AND r.workflow_id = ? AND rt.track = 'email' AND rt.state = 'in_progress' AND rt.hold IS NULL
+       AND rt.current_step = 0
+       AND (rt.next_step_at IS NULL OR datetime(rt.next_step_at) < ?)`
+  ).get(emailAccountId, workflowId, day.end) as { c: number }).c;
+  return Math.max(0, firstCap - sent - waiting);
 }
 
 function getLocalParts(tz: string, date = new Date()): { hour: number; minute: number; isoWeekday: number } {
@@ -2211,6 +2284,37 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
     emailsSentToday.set(emailAccountId, e);
   }
 
+  // What a campaign has sent today on one mailbox, split between first emails and
+  // follow-ups — lazy and cached per (emailAccountId, workflowId) pair, since the split's
+  // cap is each campaign's own (see lib/campaigns/priority.ts), not the mailbox's as a whole.
+  const campaignEmailSplitCache = new Map<string, { first: number; followup: number }>();
+  const campaignEmailSplitToday = (emailAccountId: string, workflowId: string, tz: string): { first: number; followup: number } => {
+    const key = `${emailAccountId}|${workflowId}`;
+    if (!campaignEmailSplitCache.has(key)) {
+      const day = localDayBoundsUtc(tz);
+      const first = (db.prepare(
+        `SELECT COUNT(*) as c FROM email_jobs ej
+         JOIN runs r ON r.id = ej.run_id
+         JOIN workflow_steps ws ON ws.id = ej.step_id
+         WHERE ej.email_account_id = ? AND r.workflow_id = ? AND ej.source = 'campaign' AND ej.status = 'sent'
+         AND ej.updated_at >= ? AND ej.updated_at < ?
+         AND ws.step_order = (SELECT MIN(f.step_order) FROM workflow_steps f WHERE f.workflow_id = ws.workflow_id AND f.track = 'email')`
+      ).get(emailAccountId, workflowId, day.start, day.end) as { c: number }).c;
+      const total = (db.prepare(
+        `SELECT COUNT(*) as c FROM email_jobs ej
+         JOIN runs r ON r.id = ej.run_id
+         WHERE ej.email_account_id = ? AND r.workflow_id = ? AND ej.source = 'campaign' AND ej.status = 'sent'
+         AND ej.updated_at >= ? AND ej.updated_at < ?`
+      ).get(emailAccountId, workflowId, day.start, day.end) as { c: number }).c;
+      campaignEmailSplitCache.set(key, { first, followup: total - first });
+    }
+    return campaignEmailSplitCache.get(key)!;
+  };
+  // Within-tick reservations against the same (emailAccountId, workflowId) split, so two
+  // due steps for the same campaign in one tick don't both read the DB count as if they
+  // were the only one spending it.
+  const campaignEmailSplitPlanned = new Map<string, { first: number; followup: number }>();
+
   // Steps cache: (workflow_id, track) → steps filtered by that track
   const stepsCache = new Map<string, WorkflowStep[]>();
   const getSteps = (workflowId: string, track: string): WorkflowStep[] => {
@@ -2347,7 +2451,15 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
         enrolledEmailPairs.add(emailKey);
         const emailLimits = emailAccountLimitsMap.get(emailAccId);
         if (emailLimits) {
-          const emailSlotsLeft = emailEnrollmentRoom(db, emailAccId, emailLimits, emailsSentToday.get(emailAccId) ?? 0);
+          let emailSlotsLeft = emailEnrollmentRoom(db, emailAccId, emailLimits, emailsSentToday.get(emailAccId) ?? 0);
+          // Enrolling always spends the FIRST half of this campaign's own split — a track
+          // with no follow-up step ever has nothing to reserve room for, so it keeps the
+          // whole day.
+          if (emailSlotsLeft > 0 && getSteps(run.workflow_id, "email").length > 1) {
+            const share = emailPriorityOf(db, run.workflow_id);
+            const split = campaignEmailSplitToday(emailAccId, run.workflow_id, emailLimits.timezone);
+            emailSlotsLeft = Math.min(emailSlotsLeft, firstEmailEnrollmentRoom(db, emailAccId, run.workflow_id, emailLimits, split.first, share));
+          }
           if (emailSlotsLeft > 0) {
             const pendingEmail = db.prepare(
               `SELECT rt.id, rt.run_profile_id, rt.track FROM run_profile_tracks rt
@@ -2482,6 +2594,26 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
         const effectiveLimit = emailLimits ? effectiveEmailLimit(emailLimits) : 50;
         if (sentToday + planned >= effectiveLimit) {
           toReschedule.push({ tr, schedule: emailLimits ? emailSendWindow(db, tr, emailLimits) : limits, channel: "email" });
+        } else if (emailLimits && steps.length > 1 && emailTypeHasDemand(db, profileEmailAccountId, tr.workflow_id, localDayBoundsUtc(emailLimits.timezone).end, stepIndex !== 0)) {
+          // Within the mailbox's overall room, this campaign's own priority further splits
+          // it between a contact's first email and its follow-ups (lib/campaigns/priority.ts).
+          // Only checked once the OTHER kind has somewhere to spend today — a campaign
+          // sending only first emails, or only follow-ups, keeps the whole remaining room.
+          const isFirstEmail = stepIndex === 0;
+          const share = emailPriorityOf(db, tr.workflow_id);
+          const { first: firstCap, followup: followupCap } = splitDailyAllowance(effectiveLimit, share);
+          const split = campaignEmailSplitToday(profileEmailAccountId, tr.workflow_id, emailLimits.timezone);
+          const splitKey = `${profileEmailAccountId}|${tr.workflow_id}`;
+          const splitPlanned = campaignEmailSplitPlanned.get(splitKey) ?? { first: 0, followup: 0 };
+          const soFar = isFirstEmail ? split.first + splitPlanned.first : split.followup + splitPlanned.followup;
+          const cap = isFirstEmail ? firstCap : followupCap;
+          if (soFar >= cap) {
+            toReschedule.push({ tr, schedule: emailSendWindow(db, tr, emailLimits), channel: isFirstEmail ? "first email" : "follow-up email" });
+          } else {
+            campaignEmailSplitPlanned.set(splitKey, isFirstEmail ? { ...splitPlanned, first: splitPlanned.first + 1 } : { ...splitPlanned, followup: splitPlanned.followup + 1 });
+            emailsPlanned.set(profileEmailAccountId, planned + 1);
+            toExecute.push(tr);
+          }
         } else {
           emailsPlanned.set(profileEmailAccountId, planned + 1);
           toExecute.push(tr);

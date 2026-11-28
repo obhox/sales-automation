@@ -633,3 +633,28 @@ describe("the spam filter", () => {
     expect((await put({ spam_filter_default: "inherit" }, "admin")).statusCode).toBe(400);
   });
 });
+
+describe("the sending priority split", () => {
+  it("defaults to an even, inherited split, is a campaign setting a member may change, and only an admin may change the workspace default", async () => {
+    const c = campaign([]);
+    const put = (body: Record<string, unknown>, role: "member" | "manager" | "admin") => call(settingsHandler, { method: "PUT", query: { id: c.workflow }, body, headers: as(c, role) });
+
+    const read = await call(settingsHandler, { method: "GET", query: { id: c.workflow }, headers: as(c, "viewer") });
+    expect(read.body.settings).toMatchObject({ email_priority: "inherit", email_priority_default: 50 });
+
+    const own = await put({ email_priority: 70 }, "member");
+    expect(own.statusCode).toBe(200);
+    expect(own.body.settings).toMatchObject({ email_priority: 70, email_priority_default: 50 });
+
+    expect((await put({ email_priority: "inherit" }, "member")).body.settings).toMatchObject({ email_priority: "inherit" });
+    expect((await put({ email_priority: 101 }, "member")).statusCode).toBe(400);
+    expect((await put({ email_priority: -1 }, "member")).statusCode).toBe(400);
+    expect((await put({ email_priority: 1.5 }, "member")).statusCode).toBe(400);
+
+    const refused = await put({ email_priority_default: 30 }, "manager");
+    expect(refused.statusCode).toBe(403);
+    expect(refused.body).toMatchObject({ required_role: "admin" });
+    const allowed = await put({ email_priority_default: 30 }, "admin");
+    expect(allowed.body.settings).toMatchObject({ email_priority: "inherit", email_priority_default: 30 });
+  });
+});

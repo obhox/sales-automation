@@ -4,6 +4,9 @@
 import type DatabaseType from "better-sqlite3";
 import { campaignSpamChoice, saveSpamChoice, setWorkspaceSpamDefault, spamChoiceProblem, workspaceSpamDefault, type SpamMode } from "@/lib/campaigns/spam-filter";
 import { isSpamMode } from "@/lib/email/spam-check";
+import {
+  campaignFirstEmailShareChoice, firstEmailShareProblem, isFirstEmailShare, saveFirstEmailShareChoice, setWorkspaceFirstEmailShare, workspaceFirstEmailShare,
+} from "@/lib/campaigns/priority";
 import { saveSetup, setupOf, setupProblem, type CampaignSetup } from "@/lib/campaigns/setup";
 import { changeRunAccountPool, checkAccountPool, runAccountPool, runRotation, workflowTracks, type PoolChange } from "@/lib/outreach/enroll";
 import { roleAtLeast, type WorkspaceRole } from "@/lib/roles";
@@ -29,6 +32,10 @@ export interface CampaignSettings {
   spam_filter: "inherit" | SpamMode;
   /** The workspace's own choice, which a campaign set to "inherit" follows. */
   spam_filter_default: SpamMode;
+  /** Share of each day's email allowance this campaign reserves for a contact's first email, the rest held for follow-ups; "inherit" follows the workspace. */
+  email_priority: "inherit" | number;
+  /** The workspace's own choice, which a campaign set to "inherit" follows. */
+  email_priority_default: number;
   archived: boolean;
   channels: Array<"linkedin" | "email">;
   setup: Pick<CampaignSetup, "list_id" | "exclude" | "account_ids" | "rotation" | "email_account_ids" | "overlap">;
@@ -50,6 +57,9 @@ export interface SettingsChange {
   spam_filter?: unknown;
   /** Changes the workspace's default, not this campaign: an admin's. */
   spam_filter_default?: unknown;
+  email_priority?: unknown;
+  /** Changes the workspace's default, not this campaign: an admin's. */
+  email_priority_default?: unknown;
   setup?: unknown;
   tracking?: unknown;
 }
@@ -79,6 +89,7 @@ export function campaignSettings(db: DB, workspaceId: string, workflowId: string
     name: row.name, description: row.description, owner_id: row.owner_id,
     send_in_recipient_tz: Boolean(row.send_in_recipient_tz), ab_auto_promote: row.ab_auto_promote === 1, archived: Boolean(row.is_archived),
     spam_filter: campaignSpamChoice(db, workflowId) ?? "inherit", spam_filter_default: workspaceSpamDefault(db, workspaceId),
+    email_priority: campaignFirstEmailShareChoice(db, workflowId) ?? "inherit", email_priority_default: workspaceFirstEmailShare(db, workspaceId),
     channels: workflowTracks(db, workflowId) as CampaignSettings["channels"],
     // What the run in flight is really using, where there is one: the setup is only what it was launched with.
     setup: {
@@ -96,7 +107,7 @@ export function campaignSettings(db: DB, workspaceId: string, workflowId: string
 }
 
 /** The parts of a change that alter how the campaign sends, as against what it is called. */
-const SENDING_KEYS = ["send_in_recipient_tz", "ab_auto_promote", "spam_filter", "setup", "tracking"] as const;
+const SENDING_KEYS = ["send_in_recipient_tz", "ab_auto_promote", "spam_filter", "email_priority", "setup", "tracking"] as const;
 
 /**
  * Whether this role may make this change. Anyone who can edit campaigns can rename one or
@@ -121,6 +132,11 @@ export function settingsProblem(db: DB, workspaceId: string, workflowId: string,
     if (spam) return spam;
   }
   if (change.spam_filter_default !== undefined && !isSpamMode(change.spam_filter_default)) return "spam_filter_default must be off, flag or remove";
+  if (change.email_priority !== undefined) {
+    const priority = firstEmailShareProblem(change.email_priority);
+    if (priority) return priority;
+  }
+  if (change.email_priority_default !== undefined && !isFirstEmailShare(change.email_priority_default)) return "email_priority_default must be a whole number from 0 to 100";
   const setup = setupProblem(db, workspaceId, change.setup);
   if (setup) return setup;
   const picked = change.setup as Partial<CampaignSetup> | undefined;
@@ -155,6 +171,8 @@ export function saveSettings(db: DB, workspaceId: string, workflowId: string, ch
     if (change.ab_auto_promote !== undefined) db.prepare("UPDATE workflows SET ab_auto_promote = ? WHERE id = ?").run(change.ab_auto_promote ? 1 : 0, workflowId);
     if (change.spam_filter !== undefined) saveSpamChoice(db, workflowId, change.spam_filter);
     if (isSpamMode(change.spam_filter_default)) setWorkspaceSpamDefault(db, workspaceId, change.spam_filter_default);
+    if (change.email_priority !== undefined) saveFirstEmailShareChoice(db, workflowId, change.email_priority);
+    if (isFirstEmailShare(change.email_priority_default)) setWorkspaceFirstEmailShare(db, workspaceId, change.email_priority_default);
 
     if (change.setup) {
       const next = saveSetup(db, workflowId, change.setup as Partial<CampaignSetup>);

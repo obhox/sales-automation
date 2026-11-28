@@ -67,6 +67,13 @@ async function gatePage(req: NextRequest) {
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
+  // RFC 8414 / RFC 9728 discovery documents must be public by design —
+  // MCP clients fetch them before any auth exists. Rewrites map these to
+  // /api/oauth/metadata-*, but middleware runs before rewrites, so exempt
+  // them here or gatePage() redirects them to /login (HTML), breaking
+  // every MCP client's first connection attempt with "Failed to parse JSON".
+  if (pathname.startsWith("/.well-known/")) return NextResponse.next();
+
   if (!pathname.startsWith("/api/")) return gatePage(req);
   if (PUBLIC_API_PREFIXES.some(p => pathname.startsWith(p))) return NextResponse.next();
 

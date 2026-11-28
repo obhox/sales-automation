@@ -25,6 +25,12 @@ interface SettingsData {
 
 const ACCOUNT_WORD: Record<string, string> = { active: "Active", warming_up: "Warming up", weekly_hold: "Weekly limit", paused: "Paused", needs_signin: "Needs sign-in", disconnected: "Disconnected", never_connected: "Not connected" };
 
+/** Digits only, clamped to a whole percent. */
+function shareFrom(text: string): number {
+  const digits = text.replace(/[^0-9]/g, "").slice(0, 3);
+  return Math.max(0, Math.min(100, digits === "" ? 0 : Number(digits)));
+}
+
 /** A titled block of the settings page. */
 function Section({ title, subtitle, children }: { title: string; subtitle?: ReactNode; children: ReactNode }) {
   return (
@@ -339,6 +345,49 @@ export function SettingsScreen() {
                 <p className="text-11 leading-4 text-ink-3">
                   {can.admin ? "What every campaign follows unless it names its own." : "What every campaign follows unless it names its own. An admin changes it."}
                   {" "}It looks for known trigger words and habits (urgency, guarantees, ALL CAPS, !!!, link shorteners). It is not a deliverability score: mailbox reputation and authentication weigh more.
+                </p>
+              </div>
+            </Section>
+
+            <Section title="Sending priority" subtitle="How each mailbox's day is split between a contact's first email and its follow-ups">
+              {(() => {
+                const mode = form.email_priority === "inherit" ? "inherit" : "custom";
+                const value = form.email_priority === "inherit" ? form.email_priority_default : form.email_priority;
+                return (
+                  <>
+                    <Segmented
+                      size="sm" label="Sending priority for this campaign" value={mode}
+                      onChange={(next: "inherit" | "custom") => !sendingLocked && set({ email_priority: next === "inherit" ? "inherit" : value })}
+                      options={[{ value: "inherit", label: `Workspace default (${form.email_priority_default}% first emails)` }, { value: "custom", label: "Custom split" }]}
+                    />
+                    {mode === "custom" ? (
+                      <div className="flex items-center gap-2">
+                        <Input
+                          inputMode="numeric" className="w-16" value={String(value)} disabled={sendingLocked}
+                          onChange={(event) => set({ email_priority: shareFrom(event.target.value) })}
+                          aria-label="Share of each day's email allowance for first emails"
+                        />
+                        <span className="text-115 text-ink-2">% of each day&rsquo;s email allowance to a contact&rsquo;s first email; the rest is held for follow-ups ({100 - value}%).</span>
+                      </div>
+                    ) : (
+                      <p className="text-11 leading-4 text-ink-3">{form.email_priority_default}% of each day&rsquo;s email allowance goes to a contact&rsquo;s first email, {100 - form.email_priority_default}% is held for follow-ups.</p>
+                    )}
+                  </>
+                );
+              })()}
+              <div className="flex flex-col gap-1.5 border-t border-line pt-3">
+                <span className="text-105 font-semibold text-ink-2">Workspace default</span>
+                <div className="flex items-center gap-2">
+                  <Input
+                    inputMode="numeric" className="w-16" value={String(form.email_priority_default)} disabled={!can.admin || readOnly}
+                    onChange={(event) => can.admin && !readOnly && set({ email_priority_default: shareFrom(event.target.value) })}
+                    aria-label="Workspace default share of each day's email allowance for first emails"
+                  />
+                  <span className="text-115 text-ink-2">% of each day&rsquo;s email allowance to a contact&rsquo;s first email, the rest held for follow-ups.</span>
+                </div>
+                <p className="text-11 leading-4 text-ink-3">
+                  {can.admin ? "What every campaign follows unless it names its own split." : "What every campaign follows unless it names its own split. An admin changes it."}
+                  {" "}A single-step email sequence always gets the whole day: the split only holds room back once a campaign has follow-ups to reserve it for.
                 </p>
               </div>
             </Section>
