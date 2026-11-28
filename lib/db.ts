@@ -1898,6 +1898,7 @@ function runMigrations(db: Database.Database) {
   companiesSchema(db);
   pipelineSchema(db);
   spamFilterSchema(db);
+  emailPrioritySchema(db);
   relaxTaskContact(db);
 
   encryptLegacySecretsMigration(db);
@@ -3149,5 +3150,20 @@ function spamFilterSchema(db: Database.Database) {
     if (!columnNames(db, "workflows").includes("spam_filter")) db.exec("ALTER TABLE workflows ADD COLUMN spam_filter TEXT");
   } catch (err) {
     console.warn("[db] could not add the spam filter setting; it will be tried again on the next start:", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
+ * What share of a mailbox's day a campaign reserves for a contact's first email, the rest
+ * held for its follow-ups: NULL follows the workspace's own choice (workspace_settings
+ * 'email_priority_default', split evenly when it has made none), otherwise a whole percent
+ * from 0 to 100. A column of its own and not a switch in a JSON blob, because the runner
+ * reads it when it decides whether an email may send.
+ */
+function emailPrioritySchema(db: Database.Database) {
+  try {
+    if (!columnNames(db, "workflows").includes("email_priority")) db.exec("ALTER TABLE workflows ADD COLUMN email_priority INTEGER");
+  } catch (err) {
+    console.warn("[db] could not add the email priority setting; it will be tried again on the next start:", err instanceof Error ? err.message : err);
   }
 }

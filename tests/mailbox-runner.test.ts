@@ -235,3 +235,58 @@ describe("how many contacts a mailbox is given to send", () => {
     expect(started(c.run)).toBe(3);
   });
 });
+
+describe("the campaign's own split between first emails and follow-ups", () => {
+  // Real sends from one mailbox are also paced seconds apart (see emailPaceGate), so within
+  // a single tick only the first of several due emails actually completes — the rest are
+  // "Pacing …" rescheduled, not failed, and are not what is being tested here. The planning
+  // decision this split makes is what these log lines capture, regardless of pacing.
+  const capped = (run: string, channel: "email" | "first email" | "follow-up email") =>
+    (db().prepare("SELECT COUNT(*) c FROM logs WHERE run_id = ? AND message LIKE ?").get(run, `Daily ${channel} limit reached%`) as { c: number }).c;
+
+  it("does not hold first emails back until some follow-up is actually due, whatever share is set", async () => {
+    const c = campaign({ contacts: 5, mailbox: { daily_email_limit: 2 } });
+    // Mostly favours follow-ups — but none exist yet, so the ordinary daily cap decides alone.
+    db().prepare("UPDATE workflows SET email_priority = 20 WHERE id = ?").run(c.workflow);
+    await tick(getDb(), { pace: false });
+    expect(capped(c.run, "first email")).toBe(0);
+    expect(capped(c.run, "email")).toBe(3); // 3 of 5 exceed the real 2-email daily cap, same as without any split
+  });
+
+  it("never splits a sequence with no follow-up step, whatever share is set", async () => {
+    const c = campaign({ contacts: 5, steps: [{}], mailbox: { daily_email_limit: 2 } });
+    db().prepare("UPDATE workflows SET email_priority = 10 WHERE id = ?").run(c.workflow);
+    await tick(getDb(), { pace: false });
+    expect(capped(c.run, "first email")).toBe(0);
+    expect(capped(c.run, "email")).toBe(3); // the whole day, not held back to 10% of it
+  });
+
+  it("splits the day between first emails and follow-ups once both are due, by this campaign's own share", async () => {
+    const c = campaign({ contacts: 4, mailbox: { daily_email_limit: 4 } });
+    // Two contacts are already past their first email; two are still on it.
+    db().prepare("UPDATE run_profile_tracks SET current_step = 1 WHERE run_profile_id = ?").run(`${c.targets[0]}-rp`);
+    db().prepare("UPDATE run_profile_tracks SET current_step = 1 WHERE run_profile_id = ?").run(`${c.targets[1]}-rp`);
+    // 25% of 4 to first emails (1), the rest (3) to follow-ups.
+    db().prepare("UPDATE workflows SET email_priority = 25 WHERE id = ?").run(c.workflow);
+    await tick(getDb(), { pace: false });
+    expect(capped(c.run, "first email")).toBe(1); // only one of the two first emails fit in its 1-slot share
+    expect(capped(c.run, "follow-up email")).toBe(0); // both follow-ups fit inside their 3-slot share
+    expect(capped(c.run, "email")).toBe(0); // the real daily cap (4) was never reached
+  });
+
+  it("holds new enrollment to its own share once a follow-up is already competing for the mailbox", async () => {
+    const c = campaign({ contacts: 5, mailbox: { daily_email_limit: 4 } });
+    // One contact already has a follow-up due later today — the share this campaign holds back for.
+    db().prepare("UPDATE run_profile_tracks SET current_step = 1, next_step_at = datetime('now', '+2 hours') WHERE run_profile_id = ?").run(`${c.targets[0]}-rp`);
+    // The rest have not been given a first email yet.
+    for (let i = 1; i < 5; i++) db().prepare("UPDATE run_profile_tracks SET state = 'pending', next_step_at = NULL WHERE run_profile_id = ?").run(`${c.targets[i]}-rp`);
+    // 25% of 4 is 1 — only one of the four pending contacts should be started on its first email this tick.
+    db().prepare("UPDATE workflows SET email_priority = 25 WHERE id = ?").run(c.workflow);
+    await tick(getDb(), { pace: false });
+    const startedOnFirstEmail = (db().prepare(
+      `SELECT COUNT(*) c FROM run_profile_tracks rt JOIN run_profiles rp ON rp.id = rt.run_profile_id
+       WHERE rp.run_id = ? AND rt.track = 'email' AND rt.state = 'in_progress' AND rt.current_step = 0`,
+    ).get(c.run) as { c: number }).c;
+    expect(startedOnFirstEmail).toBe(1);
+  });
+});

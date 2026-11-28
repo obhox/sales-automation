@@ -1836,6 +1836,7 @@
       "ai_context_json TEXT",
       "created_at TEXT DEFAULT datetime('now')",
       "description TEXT",
+      "email_priority INTEGER",
       "email_start TEXT NOT NULL DEFAULT 'enrolment'",
       "email_track_enabled INTEGER NOT NULL DEFAULT 1",
       "id TEXT PK1",
