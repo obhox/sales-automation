@@ -1,18 +1,22 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { CalendarClock, Check, ChevronDown, Eye, FileText, GitBranch, Mail, MessageSquare, Minus, PenLine, Plus, Send, SendHorizontal, Sparkles, Split, Trash2, UserPlus, X } from "lucide-react";
+import { CalendarClock, Check, ChevronDown, Eye, FileText, GitBranch, Mail, MessageSquare, Minus, Paperclip, PenLine, Plus, Send, SendHorizontal, Sparkles, Split, Trash2, UserPlus, X } from "lucide-react";
+import { toast } from "sonner";
 import { DaysField, HoursField } from "@/components/linkedin-accounts/SettingsFields";
 import { daysSummary, hourLabel } from "@/components/linkedin-accounts/model";
 import { Button, Checkbox, Eyebrow, IconButton, Input, Popover, Select, Switch, TextAction, Textarea, type Icon } from "@/components/ui";
+import { errorMessage } from "@/lib/client/api";
 import { cn } from "@/lib/client/cn";
 import { formatPercent, plural } from "@/lib/client/format";
 import { recordHref } from "@/lib/client/nav";
+import { uploadStepAttachment, removeStepAttachment } from "./api";
 import { MessageEditor } from "./MessageEditor";
 import { SpamCheck } from "./SpamCheck";
 import {
-  AI_LANGUAGES, CONNECT_NOTE_LIMIT, DAY, HOUR, MAX_VERSIONS, STEP_KIND_LABEL, gateOn, leader, letter, mergeTags, performance, setWaitBefore, splitLabel, stepProblems, stepTitle,
+  AI_LANGUAGES, ATTACHMENT_MAX_BYTES, CONNECT_NOTE_LIMIT, DAY, HOUR, MAX_VERSIONS, STEP_ATTACHMENTS_MAX_COUNT, STEP_ATTACHMENTS_MAX_TOTAL_BYTES, STEP_KIND_LABEL,
+  fileSize, gateOn, leader, letter, mergeTags, performance, setWaitBefore, splitLabel, stepProblems, stepTitle,
   updateRow, versionShares, versionsOf, waitBefore,
-  type BuilderData, type Doc, type LaneItem, type Row, type StepInput, type Track, type VariantInput,
+  type AttachmentMeta, type BuilderData, type Doc, type LaneItem, type Row, type StepInput, type Track, type VariantInput,
 } from "./model";
 
 const STEP_ICON: Record<string, Icon> = { visit: Eye, connect: UserPlus, message: MessageSquare, sales_inmail: Send, email: Mail };
@@ -138,6 +142,7 @@ export function StepPanel({
 
         {row.step_type === "email" ? (
           <>
+            <AttachmentsSection row={row} workflowId={workflowId} readOnly={readOnly} set={set} />
             <Section label="Signature override">
               <div className="flex items-start gap-2">
                 <div className="min-w-0 flex-1">
@@ -215,6 +220,64 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
       </div>
       <div className="mt-0.5 shrink-0">{children}</div>
     </div>
+  );
+}
+
+/** Files this email sends with it. Uploaded straight to the campaign's attachment library — see lib/outreach/attachments.ts — so this works even on a step not yet saved. */
+function AttachmentsSection({ row, workflowId, readOnly, set }: { row: Row; workflowId: string; readOnly: boolean; set: (patch: Partial<StepInput>) => void }) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const files = row.email_attachments ?? [];
+
+  async function onFiles(list: FileList | null) {
+    const chosen = Array.from(list ?? []);
+    if (fileRef.current) fileRef.current.value = "";
+    if (chosen.length === 0) return;
+    if (files.length + chosen.length > STEP_ATTACHMENTS_MAX_COUNT) return void toast.error(`At most ${STEP_ATTACHMENTS_MAX_COUNT} files can be attached to one email.`);
+    const tooBig = chosen.find((file) => file.size > ATTACHMENT_MAX_BYTES);
+    if (tooBig) return void toast.error(`${tooBig.name} is larger than ${ATTACHMENT_MAX_BYTES / 1024 / 1024} MB.`);
+    const already = files.reduce((sum, file) => sum + file.size_bytes, 0);
+    if (already + chosen.reduce((sum, file) => sum + file.size, 0) > STEP_ATTACHMENTS_MAX_TOTAL_BYTES) return void toast.error(`Its files would add up to more than ${STEP_ATTACHMENTS_MAX_TOTAL_BYTES / 1024 / 1024} MB.`);
+    setUploading(true);
+    try {
+      const uploaded: AttachmentMeta[] = [];
+      for (const file of chosen) uploaded.push(await uploadStepAttachment(workflowId, file));
+      set({ email_attachments: [...files, ...uploaded] });
+    } catch (cause) {
+      toast.error(errorMessage(cause));
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function remove(attachmentId: string) {
+    set({ email_attachments: files.filter((file) => file.id !== attachmentId) });
+    try { await removeStepAttachment(attachmentId); } catch (cause) { toast.error(errorMessage(cause)); }
+  }
+
+  return (
+    <Section label="Attachments" aside={files.length ? `${files.length} of ${STEP_ATTACHMENTS_MAX_COUNT}` : undefined}>
+      {files.length > 0 ? (
+        <ul className="flex flex-wrap gap-1.5" aria-label="Files this email sends with it">
+          {files.map((file) => (
+            <li key={file.id} className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-subtle pl-2 pr-1 text-11 text-ink-2">
+              <Paperclip size={11} className="shrink-0" aria-hidden="true" /><span className="truncate font-medium">{file.filename}</span><span className="shrink-0 text-ink-3">{fileSize(file.size_bytes)}</span>
+              {readOnly ? null : (
+                <button type="button" onClick={() => void remove(file.id)} aria-label={`Remove ${file.filename}`} className="inline-flex size-4 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-control hover:text-ink">
+                  <X size={11} aria-hidden="true" />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {readOnly ? null : (
+        <>
+          <input ref={fileRef} type="file" multiple hidden onChange={(event) => void onFiles(event.target.files)} />
+          <Button size="sm" icon={Paperclip} loading={uploading} disabled={files.length >= STEP_ATTACHMENTS_MAX_COUNT} onClick={() => fileRef.current?.click()} className="self-start">Add a file</Button>
+        </>
+      )}
+    </Section>
   );
 }
 

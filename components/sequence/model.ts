@@ -5,12 +5,18 @@
 // built is lost by opening it here) and gives every row a `ref`: its id once published, or
 // a key until then. Gates name the row they sit on by that ref.
 import type { BuilderData, StepFigures, VersionFigures } from "@/lib/campaigns/builder";
+import type { AttachmentMeta } from "@/lib/outreach/attachments";
 import type { Effect, GateInput, GateKind, Outcome, OutcomeAction, SequenceDraft, SequenceSettings, StepInput, Track, VariantInput } from "@/lib/outreach/publish";
 import { lintTemplate } from "@/lib/outreach/render";
 import type { ConditionGroup, WorkflowCondition } from "@/lib/platform/conditions";
 import { formatCount, formatPercent, plural, rate } from "@/lib/client/format";
 
-export type { BuilderData, ConditionGroup, Effect, GateKind, Outcome, OutcomeAction, SequenceDraft, SequenceSettings, StepFigures, StepInput, Track, VariantInput, VersionFigures, WorkflowCondition };
+export type { AttachmentMeta, BuilderData, ConditionGroup, Effect, GateKind, Outcome, OutcomeAction, SequenceDraft, SequenceSettings, StepFigures, StepInput, Track, VariantInput, VersionFigures, WorkflowCondition };
+// Mirrors lib/outreach/attachments.ts: duplicated rather than imported, so this client
+// model never pulls in that file's Node-only code (crypto, better-sqlite3).
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const STEP_ATTACHMENTS_MAX_COUNT = 5;
+export const STEP_ATTACHMENTS_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 
 export type SendType = "visit" | "connect" | "message" | "sales_inmail" | "email";
 export interface Row extends StepInput { ref: string }
@@ -111,6 +117,7 @@ export function fingerprint(doc: Doc): string {
       ...Object.fromEntries(STEP_FIELDS.map((field) => [field, blank((step as unknown as Record<string, unknown>)[field], field)])),
       templates: step.step_type === "delay" || step.step_type === "visit" || step.step_type === "connect" ? [] : [...(step.template_ids ?? []), ...(step.template_id && !(step.template_ids ?? []).length ? [step.template_id] : [])],
       versions: step.step_type === "email" ? (step.email_variants ?? []).map((variant) => ({ id: variant.id ?? null, subject: variant.subject ?? "", body: variant.body ?? "", weight: variant.weight ?? null })) : [],
+      attachments: step.step_type === "email" ? (step.email_attachments ?? []).map((file) => file.id) : [],
     })),
     gates: draft.gates.map((gate) => ({ source: gate.source, kind: gate.kind, conditions: gate.kind === "conditions" ? gate.conditions : null, on_true: outcome(gate.on_true!), on_false: outcome(gate.on_false!) }))
       .sort((a, b) => a.source.localeCompare(b.source)),
@@ -135,7 +142,7 @@ export const STEP_CHOICES: Record<Track, Array<{ type: SendType; label: string; 
 
 function blankStep(track: Track, type: SendType): Row {
   const ref = newRef();
-  if (type === "email") return { ref, key: ref, track, step_type: "email", email_subject: "", email_body: "", email_delivery_mode: "plain", email_track_opens: 0, email_track_clicks: 0, email_in_thread: 0, email_variants: [], template_ids: [] };
+  if (type === "email") return { ref, key: ref, track, step_type: "email", email_subject: "", email_body: "", email_delivery_mode: "plain", email_track_opens: 0, email_track_clicks: 0, email_in_thread: 0, email_variants: [], email_attachments: [], template_ids: [] };
   if (type === "connect") return { ref, key: ref, track, step_type: "connect", connect_note: "" };
   if (type === "visit") return { ref, key: ref, track, step_type: "visit" };
   return { ref, key: ref, track, step_type: type, message_body: "", ...(type === "sales_inmail" ? { email_subject: "" } : {}), template_ids: [] };
@@ -286,6 +293,12 @@ export function laneItems(doc: Doc, track: Track): LaneItem[] {
 }
 
 export const stepCount = (doc: Doc, track: Track) => doc[track].filter(isSending).length;
+
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 /** "Wait 2 days", "Wait 6 hours", "Wait 1 day 12 hours". */
 export function waitLabel(seconds: number | null | undefined): string {

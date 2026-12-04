@@ -2330,6 +2330,23 @@ function sequenceEngineSchema(db: Database.Database) {
     add("workflow_steps", "email_control_weight", "INTEGER");
     add("workflow_step_email_variants", "weight", "INTEGER");
 
+    // Files an email step sends with it (a PDF, a deck). Content lives here, scoped to the
+    // campaign rather than to any one step, because a brand-new step in the builder has no
+    // id of its own until the sequence is first published — see lib/outreach/attachments.ts.
+    // A step just carries the ids of the ones it uses, in email_attachments_json below.
+    db.exec(`CREATE TABLE IF NOT EXISTS workflow_attachments (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL,
+      content_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      content BLOB NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`);
+    db.exec("CREATE INDEX IF NOT EXISTS idx_workflow_attachments_workflow ON workflow_attachments(workflow_id)");
+    add("workflow_steps", "email_attachments_json", "TEXT");
+
     // A branch is now one kind of gate. kind says what is asked ('conditions' is the branch
     // as it always was); the outcome columns say what happens on each side when that is
     // more than "jump to a step". NULL outcomes mean true_step_id / false_step_id, as before.
