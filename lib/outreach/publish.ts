@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import type DatabaseType from "better-sqlite3";
+import { copyWorkflowAttachments, STEP_ATTACHMENTS_MAX_COUNT, STEP_ATTACHMENTS_MAX_TOTAL_BYTES, type AttachmentMeta } from "@/lib/outreach/attachments";
 import type { ConditionGroup } from "@/lib/platform/conditions";
 
 type DB = DatabaseType.Database;
@@ -52,6 +53,8 @@ export interface StepInput {
   email_in_thread?: boolean | number;
   email_control_weight?: number | null;
   email_variants?: VariantInput[];
+  /** Files this email sends with it, from this campaign's attachment library. */
+  email_attachments?: AttachmentMeta[];
   ai_enabled?: boolean | number;
   ai_model?: string | null;
   ai_prompt?: string | null;
@@ -89,6 +92,12 @@ export function sequenceProblem(steps: unknown): string | null {
     }
     const weights = [step.email_control_weight, ...(Array.isArray(step.email_variants) ? step.email_variants.map((variant) => variant?.weight) : [])];
     if (weights.some((weight) => weight != null && (!Number.isInteger(weight) || weight < 1 || weight > 100))) return `${at}: a version's weight must be a whole number from 1 to 100`;
+    if (step.email_attachments != null) {
+      if (!Array.isArray(step.email_attachments) || step.email_attachments.some((file) => !file || typeof file.id !== "string" || !file.id)) return `${at}: email_attachments must be a list of uploaded files`;
+      if (step.email_attachments.length > STEP_ATTACHMENTS_MAX_COUNT) return `${at}: at most ${STEP_ATTACHMENTS_MAX_COUNT} files can be attached`;
+      const total = step.email_attachments.reduce((sum, file) => sum + (Number(file.size_bytes) || 0), 0);
+      if (total > STEP_ATTACHMENTS_MAX_TOTAL_BYTES) return `${at}: its files add up to more than ${STEP_ATTACHMENTS_MAX_TOTAL_BYTES / 1024 / 1024} MB`;
+    }
   }
   return null;
 }
@@ -111,7 +120,7 @@ export interface PublishResult {
 const STEP_COLUMNS = [
   "step_order", "track", "step_type", "template_id", "delay_seconds", "connect_note", "message_body", "email_subject", "email_body", "email_signature",
   "email_position", "email_delivery_mode", "email_track_opens", "email_track_clicks", "message_position", "ai_enabled", "ai_model", "ai_prompt",
-  "ai_max_words", "ai_language", "email_in_thread", "window_start", "window_end", "window_days", "email_control_weight",
+  "ai_max_words", "ai_language", "email_in_thread", "window_start", "window_end", "window_days", "email_control_weight", "email_attachments_json",
 ] as const;
 
 function stepValues(step: StepInput, track: Track, order: number): unknown[] {
@@ -123,6 +132,7 @@ function stepValues(step: StepInput, track: Track, order: number): unknown[] {
     step.message_position ?? 1, step.ai_enabled ? 1 : 0, step.ai_model ?? null, step.ai_prompt ?? null, step.ai_max_words ?? null, step.ai_language ?? "English",
     track === "email" && step.email_in_thread ? 1 : 0,
     step.window_start ?? null, step.window_end ?? null, step.window_days ? String(step.window_days) : null, step.email_control_weight ?? null,
+    step.email_attachments?.length ? JSON.stringify(step.email_attachments) : null,
   ];
 }
 
@@ -619,6 +629,11 @@ export function publishDraft(db: DB, workspaceId: string, workflowId: string, dr
 
 // ── Copying a campaign ────────────────────────────────────────────────────────
 
+function parseAttachments(json: string | null): AttachmentMeta[] {
+  if (!json) return [];
+  try { const parsed = JSON.parse(json) as unknown; return Array.isArray(parsed) ? parsed as AttachmentMeta[] : []; } catch { return []; }
+}
+
 /** The sequence as an editor would load it: every step with its versions and template pool, every gate, the settings. */
 export function loadSequence(db: DB, workflowId: string): Required<SequenceDraft> {
   const rows = db.prepare("SELECT * FROM workflow_steps WHERE workflow_id = ? ORDER BY track DESC, step_order, rowid").all(workflowId) as Array<Record<string, unknown>>;
@@ -629,6 +644,7 @@ export function loadSequence(db: DB, workflowId: string): Required<SequenceDraft
     id: String(row.id),
     template_ids: (templateIds.all(row.id) as Array<{ template_id: string }>).map((link) => link.template_id),
     email_variants: variants.all(row.id) as VariantInput[],
+    email_attachments: parseAttachments(row.email_attachments_json as string | null),
   }));
   const gates = gatesOf(db, workflowId).map((gate): GateInput => ({
     source: gate.source_step_id, kind: gate.kind, ...(gate.conditions ? { conditions: gate.conditions } : {}), on_true: gate.on_true, on_false: gate.on_false,
@@ -643,8 +659,14 @@ export function loadSequence(db: DB, workflowId: string): Required<SequenceDraft
  */
 export function copySequence(db: DB, workspaceId: string, fromWorkflowId: string, toWorkflowId: string): PublishedDraft {
   const source = loadSequence(db, fromWorkflowId);
+  // Attachments are copied too, under the new campaign, so the copy does not depend on the
+  // original's files staying put (and deleting the original cannot take the copy's with it).
+  const attachmentCopies = copyWorkflowAttachments(db, workspaceId, fromWorkflowId, toWorkflowId);
   // The source's ids become keys, so the copy's gates can find the copied steps.
-  const steps = source.steps.map((step) => ({ ...step, key: step.id as string, id: null, email_variants: (step.email_variants ?? []).map((variant) => ({ ...variant, id: null })) }));
+  const steps = source.steps.map((step) => ({
+    ...step, key: step.id as string, id: null, email_variants: (step.email_variants ?? []).map((variant) => ({ ...variant, id: null })),
+    email_attachments: (step.email_attachments ?? []).map((file) => attachmentCopies.get(file.id)).filter((file): file is AttachmentMeta => Boolean(file)),
+  }));
   return publishDraft(db, workspaceId, toWorkflowId, { steps, gates: source.gates, settings: source.settings });
 }
 

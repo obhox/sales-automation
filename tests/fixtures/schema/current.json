@@ -1737,6 +1737,22 @@
       "(primary key): UNIQUE (name)"
     ]
   },
+  "workflow_attachments": {
+    "columns": [
+      "content BLOB NOT NULL",
+      "content_type TEXT NOT NULL",
+      "created_at TEXT NOT NULL DEFAULT datetime('now')",
+      "filename TEXT NOT NULL",
+      "id TEXT PK1",
+      "size_bytes INTEGER NOT NULL",
+      "workflow_id TEXT NOT NULL",
+      "workspace_id TEXT NOT NULL"
+    ],
+    "indexes": [
+      "(primary key): UNIQUE (id)",
+      "idx_workflow_attachments_workflow: (workflow_id)"
+    ]
+  },
   "workflow_branches": {
     "columns": [
       "conditions_json TEXT NOT NULL",
@@ -1803,6 +1819,7 @@
       "ai_prompt TEXT",
       "connect_note TEXT",
       "delay_seconds INTEGER DEFAULT 0",
+      "email_attachments_json TEXT",
       "email_body TEXT",
       "email_control_disabled INTEGER NOT NULL DEFAULT 0",
       "email_control_weight INTEGER",

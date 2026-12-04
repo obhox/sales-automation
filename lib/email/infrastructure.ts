@@ -13,6 +13,7 @@ import { isSmtpAuthFailure } from "@/lib/email/auth-failure";
 import { markDisconnected } from "@/lib/email/connection";
 import { moveWaitingContacts } from "@/lib/email/failover";
 import { jobAttachments } from "@/lib/conversations/store";
+import { stepAttachmentContents } from "@/lib/outreach/attachments";
 import { refreshForTarget } from "@/lib/conversations/rows";
 import { recordGuardEvent } from "@/lib/email/guard-events";
 import { domainOf } from "@/lib/email/dns";
@@ -77,8 +78,10 @@ export async function dispatchEmailJob(jobId:string,owner=WORKER_ID){
     const oneClick=job.unsubscribe_mode==="link"||job.unsubscribe_mode==="header"?oneClickUnsubscribeUrl(job.id):null;
     if(oneClick){headers["List-Unsubscribe"]=`<${oneClick}>`;headers["List-Unsubscribe-Post"]="List-Unsubscribe=One-Click";}
     const content=buildEmailContent(job.body_text,{mode:job.email_delivery_mode,jobId:job.id,trackOpens:job.track_opens===1,trackClicks:job.track_clicks===1,unsubscribe});
-    // Files added to an answer in the inbox. No other email has any, so this is an empty list for a campaign.
-    const attachments=jobAttachments(db,job.id);
+    // Files added to an answer in the inbox, plus whatever this job's step currently
+    // attaches (read live from the step, not copied onto the job at enqueue time — see
+    // lib/outreach/attachments.ts for why).
+    const attachments=[...jobAttachments(db,job.id),...(job.step_id?stepAttachmentContents(db,job.step_id):[])];
     if(attachments.length&&(account.provider==="gmail"||account.provider==="microsoft"))throw new SafeSendError("A mailbox that signs in with Google or Microsoft cannot send files yet. Remove the files, or send from a mailbox connected by SMTP.");
     const receipt=account.provider==="gmail"||account.provider==="microsoft"?await sendOAuthEmail({connectionId:String(account.oauth_connection_id),fromName:account.from_name,to:job.recipient,subject:job.subject,body:content.text,html:content.html,messageId,headers:{...headers,...(job.reply_to_message_id?{"In-Reply-To":job.reply_to_message_id}:{}),...(job.references_header?{References:job.references_header}:{})}}):await sendEmail({...account,password:decryptSecret(account.password)!},job.recipient,job.subject,content.text,{messageId,headers,html:content.html,inReplyTo:job.reply_to_message_id??undefined,references:job.references_header??undefined,...(attachments.length?{attachments}:{})});
     db.transaction(()=>{

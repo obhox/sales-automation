@@ -86,6 +86,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   try {
     const receipt = await sendEmailDurably({
       workspaceId: ctx.workspaceId, emailAccountId: email_account_id, idempotencyKey: `test:${randomUUID()}`, source: "test",
+      // A step still being drafted has no id yet, so a test of it goes out with no files:
+      // they only attach once the step (and so its id) is saved.
+      ...(typeof step.id === "string" && step.id ? { stepId: step.id } : {}),
       to: recipient, subject, body, deliveryMode: step.email_delivery_mode === "enhanced" ? "enhanced" : "plain", trackOpens: false, trackClicks: false,
     });
     return res.json({ ok: true, to: recipient, subject, job_id: receipt.jobId, warnings: preview.warnings, generated: Boolean(step.ai_enabled), model: writtenBy });
