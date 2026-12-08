@@ -2609,6 +2609,12 @@ function initDb(db: Database.Database) {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
+    -- Every daily-limit guard query filters this table to a single day's rows first; without
+    -- an index that was a full-table scan run once per held contact, every runner tick.
+    CREATE INDEX IF NOT EXISTS idx_logs_created_at ON logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_logs_run_id ON logs(run_id);
+    CREATE INDEX IF NOT EXISTS idx_logs_target_id ON logs(target_id);
+
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,

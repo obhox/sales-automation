@@ -1278,6 +1278,24 @@ async function executeStep(
         return "done";
       }
 
+      // Checked here, first, rather than left to surface as a SenderPausedError out of
+      // sendEmailDurably(): a paused or disconnected mailbox holds every contact the same
+      // way regardless, so there is nothing to gain by rendering the email (AI or
+      // template), running the spam filter, and running the daily-limit guard query only
+      // to discover it here. With a large backlog held on one paused mailbox, that was
+      // real synchronous work repeated for every contact, every tick.
+      const senderHealth = db.prepare(
+        "SELECT paused_at, paused_reason, disconnected_at, disconnect_reason FROM email_accounts WHERE id = ?"
+      ).get(emailAccountId) as { paused_at: string | null; paused_reason: string | null; disconnected_at: string | null; disconnect_reason: string | null } | undefined;
+      if (senderHealth?.disconnected_at || senderHealth?.paused_at) {
+        const msg = senderHealth.disconnected_at
+          ? (senderHealth.disconnect_reason ?? "The mailbox cannot sign in to its mail server")
+          : (senderHealth.paused_reason ?? "Sender is paused by the health policy");
+        log(db, runId, target.id, "warn", `Sending mailbox is paused (${msg}) — holding ${name} until it resumes`);
+        trWait(db, tr, 1);
+        return "done";
+      }
+
       const sendWindow = within(emailSendWindow(db, tr, emailAccountLimits));
       if (!enforceSchedule(db, tr, runId, target.id, name, sendWindow)) return "done";
 
