@@ -150,7 +150,17 @@ export function ConnectPanel({ account, preset, members, onChanged, onDone, onCa
         if (method === "login") {
           takeResult(await api<LoginResult>(`/api/accounts/${id}/login`, { method: "POST", body: { step: "start", email: email.trim(), password } }));
         } else {
-          const saved = await api<{ verified: boolean; detail?: string }>(`/api/accounts/${id}/authenticate`, { method: "POST", body: { li_at: cookie.trim(), document_cookie: extraCookies.trim() || undefined } });
+          const session_context = typeof navigator !== "undefined"
+            ? {
+                userAgent: navigator.userAgent,
+                locale: navigator.language,
+                timezoneId: Intl.DateTimeFormat().resolvedOptions().timeZone,
+              }
+            : undefined;
+          const saved = await api<{ verified: boolean; detail?: string }>(`/api/accounts/${id}/authenticate`, {
+            method: "POST",
+            body: { li_at: cookie.trim() || undefined, document_cookie: extraCookies.trim() || undefined, session_context },
+          });
           if (saved.verified) toast.success(`${name || account?.name || "The account"} is signed in to LinkedIn`);
           else toast.warning("The session was saved but could not be checked", { description: saved.detail ?? "It will be checked the first time it is used." });
           onChanged();
@@ -183,7 +193,8 @@ export function ConnectPanel({ account, preset, members, onChanged, onDone, onCa
     }
   }
 
-  const formReady = email.trim() !== "" && (reconnecting || name.trim() !== "") && (method === "login" ? password !== "" : cookie.trim() !== "");
+  const hasJsonCookies = extraCookies.trim().startsWith("[") || extraCookies.trim().startsWith("{");
+  const formReady = email.trim() !== "" && (reconnecting || name.trim() !== "") && (method === "login" ? password !== "" : cookie.trim() !== "" || hasJsonCookies);
   const proxyNote = account?.proxy ? `through the proxy ${account.proxy.label || hostOf(account.proxy.server)}` : proxy.url.trim() ? "through the proxy below" : "from this server";
 
   return (
@@ -229,10 +240,10 @@ export function ConnectPanel({ account, preset, members, onChanged, onDone, onCa
             </Field>
           ) : (
             <>
-              <Field label="li_at cookie" hint="In the signed-in browser: developer tools → Application → Cookies → linkedin.com → li_at.">
-                {(id) => <Input id={id} icon={KeyRound} value={cookie} onChange={(event) => setCookie(event.target.value)} autoComplete="off" spellCheck={false} className="font-mono" required />}
+              <Field label="li_at cookie" hint="In the signed-in browser: developer tools → Application → Cookies → linkedin.com → li_at (optional if pasting full cookie JSON below).">
+                {(id) => <Input id={id} icon={KeyRound} value={cookie} onChange={(event) => setCookie(event.target.value)} autoComplete="off" spellCheck={false} className="font-mono" required={!hasJsonCookies} />}
               </Field>
-              <Field label="Other cookies (optional)" hint="The output of document.cookie on linkedin.com. Sales Navigator needs these.">
+              <Field label="Other cookies or Cookie JSON (optional)" hint="Paste document.cookie output or a full JSON cookie export (includes HttpOnly cookies like bscookie/dfpfpt for Google Sign-In accounts).">
                 {(id) => <Textarea id={id} value={extraCookies} onChange={(event) => setExtraCookies(event.target.value)} rows={2} spellCheck={false} className="font-mono" />}
               </Field>
             </>

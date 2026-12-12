@@ -47,10 +47,16 @@ export class ProxyUnavailableError extends Error {
 
 // What Chromium reports when a proxy refuses, drops or cannot be found.
 const PROXY_FAILURE = /ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SOCKS_CONNECTION_FAILED|ERR_PROXY_AUTH|ERR_NO_SUPPORTED_PROXIES|ERR_MANDATORY_PROXY_CONFIGURATION_FAILED|ERR_PROXY_CERTIFICATE_INVALID/;
+const REDIRECT_LOOP = /ERR_TOO_MANY_REDIRECTS/;
 
 /** Whether an error from the browser is the proxy failing, not the page. */
 export function isProxyFailure(error: unknown): boolean {
   return PROXY_FAILURE.test(error instanceof Error ? error.message : String(error));
+}
+
+/** Whether an error from the browser is an HTTP redirect loop (revoked/mismatched cookies). */
+export function isRedirectLoop(error: unknown): boolean {
+  return REDIRECT_LOOP.test(error instanceof Error ? error.message : String(error));
 }
 
 /** Throw {@link SessionExpiredError} if the page is currently on a sign-in wall. */
@@ -69,6 +75,7 @@ export async function gotoLinkedin(page: Page, url: string, timeoutMs = 30_000):
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
   } catch (error) {
     if (isProxyFailure(error)) throw new ProxyUnavailableError((error as Error).message.split("\n")[0]);
+    if (isRedirectLoop(error)) throw new SessionExpiredError("LinkedIn entered a redirect loop (expired or mismatched session cookies)");
     throw error;
   }
   throwIfSignedOut(page);
