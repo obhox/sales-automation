@@ -39,7 +39,8 @@ export interface ProfileCard {
   degree: 1 | 2 | 3 | null;
   /** `unknown` means the top card shows neither Connect nor Pending — look in the More menu. */
   relation: Relation;
-  /** LinkedIn's own invitation link for this member, when Connect is a visible action. */
+  /** The href of the Connect control, when Connect is a visible action. It says Connect is on
+   *  offer, not where to go: it may be the invitation page or just the profile itself. */
   inviteHref: string | null;
   /** Who the Pending control says the invitation went to ("Pending, click to withdraw
    *  invitation sent to <name>"); null when the card shows no Pending control. */

@@ -151,10 +151,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (action === "inspect") {
       // The same reading the connect step does, More menu included — and nothing else.
       await gotoLinkedin(page, canonicalLinkedinUrl(profileUrl));
-      const { card, relation, inviteHref, via } = await readRelation(page);
+      const { card, relation, canInvite, via } = await readRelation(page);
       return reply({
         ok: true, action, outcome: relation,
-        detail: { url: canonicalLinkedinUrl(profileUrl), name: card.name, degree: card.degree, relation, found_via: via, can_invite: !!inviteHref, invite_blocked: card.inviteBlocked, can_message: relation === "connected" && !!card.messageHref },
+        detail: { url: canonicalLinkedinUrl(profileUrl), name: card.name, degree: card.degree, relation, found_via: via, can_invite: canInvite, invite_blocked: card.inviteBlocked, can_message: relation === "connected" && !!card.messageHref },
       });
     }
 

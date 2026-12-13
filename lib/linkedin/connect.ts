@@ -11,7 +11,7 @@ import {
   type Relation,
 } from "@/lib/linkedin/dom";
 import { gotoLinkedin, throwIfSignedOut } from "@/lib/linkedin/navigation";
-import { absoluteLinkedinUrl, canonicalLinkedinUrl, profileVanity } from "@/lib/linkedin/url";
+import { canonicalLinkedinUrl, inviteUrl, profileVanity } from "@/lib/linkedin/url";
 
 export class WeeklyLimitError extends Error {}
 export class AlreadyConnectedError extends Error {}
@@ -44,9 +44,13 @@ const DEFAULT_NOTE_LIMIT = 200;
 /**
  * Send a LinkedIn connection request, and return only once LinkedIn shows it as pending.
  *
- * The flow is LinkedIn's own: read the profile, follow the member's invitation link
- * (`/preload/custom-invite/?vanityName=…` — the href of the Connect control wherever it
- * sits), and press send in the dialog that opens.
+ * Read the profile to see that the member can be invited, open LinkedIn's invitation page
+ * for them (`/preload/custom-invite/?vanityName=…`), and press send in the dialog there.
+ *
+ * The address is built from the profile the browser is on, never taken from the Connect
+ * control. That control's href used to be this address; in December 2026 it became the
+ * profile itself (the click is handled by script), so following it reloaded the profile
+ * and every invitation failed with "the invitation dialog did not open".
  *
  * Two things the previous version got wrong, both visible in production:
  *
@@ -69,15 +73,17 @@ export async function sendConnectionRequest(page: Page, linkedinUrl: string, opt
   await gotoLinkedin(page, profileUrl);
   await page.waitForTimeout(1500 + Math.random() * 1500);
 
-  const { card, relation, inviteHref } = await readRelation(page);
+  const { card, relation, canInvite } = await readRelation(page);
   if (relation === "connected") throw new AlreadyConnectedError("Already connected");
   if (relation === "pending") throw new PendingInviteError("Invitation already pending");
-  if (!inviteHref && card.inviteBlocked) {
+  if (!canInvite && card.inviteBlocked) {
     throw new InviteBlockedError("An invitation to this member was withdrawn recently — LinkedIn is not taking a new one yet");
   }
-  if (!inviteHref) throw new ConnectUnavailableError("LinkedIn does not offer Connect on this profile");
+  if (!canInvite) throw new ConnectUnavailableError("LinkedIn does not offer Connect on this profile");
 
-  await gotoLinkedin(page, absoluteLinkedinUrl(inviteHref));
+  // LinkedIn may have redirected a renamed or opaque-id address to the member's current one.
+  const vanity = profileVanity(page.url()) ?? profileVanity(profileUrl)!;
+  await gotoLinkedin(page, inviteUrl(vanity));
   const dialog = await pollUntil(
     page, readInviteDialog,
     (d) => d.open && (d.canSendWithoutNote || d.canAddNote || d.weeklyLimitReached || d.emailRequired),
@@ -112,8 +118,8 @@ export async function sendConnectionRequest(page: Page, linkedinUrl: string, opt
 export interface ProfileRelation {
   card: ProfileCard;
   relation: Relation;
-  /** LinkedIn's invitation link for this member, when they can be invited. */
-  inviteHref: string | null;
+  /** LinkedIn offers Connect for this member. */
+  canInvite: boolean;
   /** Where the answer was found: on the top card, or inside its More menu. */
   via: "card" | "menu";
 }
@@ -130,13 +136,13 @@ export async function readRelation(page: Page): Promise<ProfileRelation> {
     throw new Error(`LinkedIn profile did not load (${card.reason ?? "unknown"})`);
   }
   if (card.relation !== "unknown" || !card.hasMoreMenu) {
-    return { card, relation: card.relation, inviteHref: card.inviteHref, via: "card" };
+    return { card, relation: card.relation, canInvite: card.relation === "connectable", via: "card" };
   }
 
   const menu = await openMoreMenu(page);
   await page.keyboard.press("Escape").catch(() => {});
   if (!menu.open) throw new Error("The profile's More menu did not open");
-  return { card, relation: menu.relation, inviteHref: menu.inviteHref, via: "menu" };
+  return { card, relation: menu.relation, canInvite: menu.relation === "connectable", via: "menu" };
 }
 
 export async function openMoreMenu(page: Page) {

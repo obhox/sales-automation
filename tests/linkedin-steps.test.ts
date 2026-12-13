@@ -155,6 +155,29 @@ describe("sending a connection request", () => {
     expect(log.keys).toContain("Escape"); // the menu is closed again before navigating
   });
 
+  it("opens the invitation page even when the Connect control only links back to the profile", async () => {
+    const world = base(); // what LinkedIn serves since December 2026
+    world.onClick = (what) => {
+      if (what.includes("More")) world.menu = { open: true, relation: "connectable", inviteHref: PROFILE_URL, items: ["Save to PDF", "Connect"] };
+      if (what.includes("Send without a note")) world.profile = card({ relation: "pending" });
+    };
+    const { page, log } = scripted(world);
+
+    await sendConnectionRequest(page, PROFILE_URL);
+    expect(log.gotos).toEqual([PROFILE_URL, INVITE_URL]);
+  });
+
+  it("invites under the address LinkedIn redirected the profile to", async () => {
+    const world = base();
+    world.profile = card({ relation: "connectable", inviteHref: INVITE_HREF });
+    world.landOn = (url) => (url === "https://www.linkedin.com/in/jordan-old/" ? PROFILE_URL : url);
+    acceptsSend(world);
+    const { page, log } = scripted(world);
+
+    await sendConnectionRequest(page, "https://www.linkedin.com/in/jordan-old/");
+    expect(log.gotos[1]).toBe(INVITE_URL);
+  });
+
   it("navigates to the canonical profile whatever shape the stored URL has", async () => {
     const world = base();
     world.profile = card({ relation: "connectable", inviteHref: INVITE_HREF });

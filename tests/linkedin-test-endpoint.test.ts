@@ -164,7 +164,7 @@ describe("reporting what LinkedIn showed", () => {
         found: true, reason: null, name: "Some Lead", profileId: "ACoAAx", degree: 2, relation: "unknown",
         inviteHref: null, pendingFor: null, inviteBlocked: false, messageHref: "/messaging/compose/?profileUrn=x", hasMoreMenu: true,
       },
-      relation: "connectable", inviteHref: "/preload/custom-invite/?vanityName=some-lead", via: "menu",
+      relation: "connectable", canInvite: true, via: "menu",
     });
     const res = await call({ action: "inspect", url: "http://linkedin.com/in/some-lead" });
     expect(res.body).toMatchObject({

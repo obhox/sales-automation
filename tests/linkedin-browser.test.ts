@@ -60,8 +60,9 @@ interface Site {
 let site: Site;
 
 const compose = `/messaging/compose/?profileUrn=urn%3Ali%3Afsd_profile%3A${ID}&recipient=${ID}&screenContext=NON_SELF_PROFILE_VIEW&interop=msgOverlay`;
+// Since December 2026 the Connect control's href is the profile itself, not the invitation page.
 const connectLink = (extra = "") =>
-  `<a ${extra} aria-label="Invite Jordan Reyes to connect" href="/preload/custom-invite/?vanityName=${VANITY}" componentkey="ConnectButtonstate:invitation:urn:li:member:100000003_connect">Connect</a>`;
+  `<a ${extra} aria-label="Invite Jordan Reyes to connect" href="/in/${VANITY}/" componentkey="ConnectButtonstate:invitation:urn:li:member:100000003_connect">Connect</a>`;
 
 const PENDING_KEY = "ConnectButtonstate:invitation:urn:li:member:100000003_pending";
 // As LinkedIn renders it: an anchor whose href goes nowhere useful, handled by script.
@@ -94,7 +95,7 @@ function profileHtml(): string {
     site.relation === "withdrawn" ? withdrawnButton() + withdrawnButton(HIDE) :
     site.relation === "connected" ? "" : `<button aria-label="Follow Jordan Reyes">Follow</button>`;
   const menuItems =
-    site.relation === "menu" ? `<a role="menuitem" href="/preload/custom-invite/?vanityName=${VANITY}" componentkey="ConnectButtonstate:invitation:urn:li:member:100000003_connect">Connect</a>` :
+    site.relation === "menu" ? `<a role="menuitem" href="/in/${VANITY}/" componentkey="ConnectButtonstate:invitation:urn:li:member:100000003_connect">Connect</a>` :
     site.relation === "pending-menu" ? `<a role="menuitem" data-where="menu" href="https://www.linkedin.com/" componentkey="${PENDING_KEY}">Pending</a>` :
     site.relation === "connected" ? `<div role="menuitem">Remove connection</div>` : "";
   return `<!doctype html><title>Jordan Reyes | LinkedIn</title>
