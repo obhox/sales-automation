@@ -37,6 +37,7 @@ import { NoPendingInviteError, WithdrawUnconfirmedError, withdrawInvitation } fr
 import { MessageUnconfirmedError, NotConnectedError, RecipientRepliedError, sendMessage } from "@/lib/linkedin/message";
 import { visitProfile } from "@/lib/linkedin/visit";
 import { SessionExpiredError } from "@/lib/linkedin/navigation";
+import { BROWSER_FAILURE_HOLD_MINUTES, browserFailureHeldUntil, holdForBrowserFailures, releaseBrowserFailureHold } from "@/lib/linkedin/browser-failure-hold";
 import { shouldSyncAccepted, syncAcceptedConnections } from "@/lib/linkedin/sync-accepted";
 
 const connect = vi.mocked(sendConnectionRequest);
@@ -178,6 +179,71 @@ describe("a signed-out LinkedIn account", () => {
     await run();
     expect(connect).toHaveBeenCalledTimes(1);
     expect(target(lead).connection_requested_at).not.toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe("repeated unrecognised browser failures", () => {
+  const navReset = () => new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation");
+
+  it("holds the account after five in a row and leaves the rest of the queue untouched", async () => {
+    // A sick session the signed-out check cannot see used to burn its whole due list:
+    // every contact got the same generic error, a retry slot, and the runner moved on.
+    const c = campaign([{ type: "visit" }]);
+    const leads = Array.from({ length: 7 }, () => c.enrol());
+    visit.mockRejectedValue(navReset());
+
+    await run();
+
+    expect(visit).toHaveBeenCalledTimes(5);
+    for (const lead of leads.slice(0, 5)) {
+      expect(track(lead)).toMatchObject({ state: "in_progress", attempts: 1 });
+      expect(track(lead).next_step_at).not.toBeNull();
+    }
+    for (const lead of leads.slice(5)) {
+      expect(track(lead)).toMatchObject({ state: "in_progress", attempts: 0, error_message: null });
+    }
+    expect(logs(c.runId).some((l) => l.level === "error" && /browser steps are failing repeatedly/.test(l.message))).toBe(true);
+    const sessionError = (db().prepare("SELECT session_error FROM accounts WHERE id = ?").get(c.accountId) as { session_error: string }).session_error;
+    expect(sessionError).toMatch(/failed 5 times in a row/);
+
+    // The hold carries across ticks: the still-due contacts are not knocked again.
+    await run();
+    expect(visit).toHaveBeenCalledTimes(5);
+
+    visit.mockResolvedValue(undefined);
+    releaseBrowserFailureHold(c.accountId);
+  });
+
+  it("a working browser step breaks the run, so scattered failures never trip it", async () => {
+    const c = campaign([{ type: "visit" }]);
+    Array.from({ length: 10 }, () => c.enrol());
+    visit
+      .mockRejectedValueOnce(navReset()).mockRejectedValueOnce(navReset())
+      .mockRejectedValueOnce(navReset()).mockRejectedValueOnce(navReset())
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(navReset());
+
+    await run();
+
+    // 4 failures, 1 success (counter reset), then 5 failures: the trip lands on the tenth.
+    expect(visit).toHaveBeenCalledTimes(10);
+    expect(logs(c.runId).some((l) => l.level === "error" && /browser steps are failing repeatedly/.test(l.message))).toBe(true);
+
+    visit.mockResolvedValue(undefined);
+    releaseBrowserFailureHold(c.accountId);
+  });
+
+  it("the hold itself expires, and a fresh sign-in releases it early", () => {
+    const now = 1_000_000;
+    holdForBrowserFailures("hold-test-acct", now);
+    expect(browserFailureHeldUntil("hold-test-acct", now)).toBe(now + BROWSER_FAILURE_HOLD_MINUTES * 60_000);
+    expect(browserFailureHeldUntil("hold-test-acct", now + BROWSER_FAILURE_HOLD_MINUTES * 60_000 - 1)).not.toBeNull();
+    expect(browserFailureHeldUntil("hold-test-acct", now + BROWSER_FAILURE_HOLD_MINUTES * 60_000)).toBeNull();
+
+    holdForBrowserFailures("hold-test-acct", now);
+    releaseBrowserFailureHold("hold-test-acct");
+    expect(browserFailureHeldUntil("hold-test-acct", now)).toBeNull();
   });
 });
 

@@ -67,16 +67,34 @@ export function normaliseProxyUrl(url: string): string {
   return `${parsed.protocol}//${parsed.host}`;
 }
 
+export interface SessionContextOverrides {
+  userAgent?: string | null;
+  locale?: string | null;
+  timezoneId?: string | null;
+}
+
 /**
  * The settings a new sign-in for this account will be created with: the built-in
  * browser, plus the account's proxy when it has one. With a proxy the browser's time
  * zone follows the account's, so the clock and the network address agree about where
- * the member is.
+ * the member is. Cookie-paste sign-ins may pass the originating browser's userAgent,
+ * locale, and timezoneId so LinkedIn does not revoke the session on fingerprint drift.
  */
-export function contextForNewSession(account: ProxySettings): SessionContextRecord {
-  if (!account.proxy_url) return { ...BUILT_IN };
+export function contextForNewSession(account: ProxySettings, overrides?: SessionContextOverrides): SessionContextRecord {
+  const userAgent = overrides?.userAgent?.trim() || BUILT_IN.userAgent;
+  const locale = overrides?.locale?.trim() || BUILT_IN.locale;
+  if (!account.proxy_url) {
+    return {
+      ...BUILT_IN,
+      userAgent,
+      locale,
+      timezoneId: overrides?.timezoneId?.trim() || BUILT_IN.timezoneId,
+    };
+  }
   return {
     ...BUILT_IN,
+    userAgent,
+    locale,
     timezoneId: account.timezone || BUILT_IN.timezoneId,
     proxy: {
       server: account.proxy_url,
@@ -135,4 +153,96 @@ export function playwrightOptions(record: SessionContextRecord, storageState: ob
     options.proxy = { server: record.proxy.server, ...(record.proxy.username ? { username: record.proxy.username } : {}), ...(password ? { password } : {}) };
   }
   return options;
+}
+
+export interface UserAgentOverrideParams {
+  userAgent: string;
+  acceptLanguage: string;
+  platform: string;
+  userAgentMetadata: {
+    brands: { brand: string; version: string }[];
+    fullVersion: string;
+    platform: string;
+    platformVersion: string;
+    architecture: string;
+    model: string;
+    mobile: boolean;
+  };
+}
+
+/**
+ * Derive CDP `Network.setUserAgentOverride` parameters directly from the stored
+ * `SessionContextRecord` so HTTP Client Hints (`Sec-CH-UA*`) and `navigator.platform`
+ * match the account's recorded User-Agent instead of StealthPlugin's hardcoded Windows fallback.
+ */
+export function buildUserAgentOverride(userAgent: string, locale: string): UserAgentOverrideParams {
+  const versionMatch = userAgent.match(/Chrome\/([\d.]+)/);
+  const fullVersion = versionMatch ? versionMatch[1] : "131.0.0.0";
+  const major = fullVersion.split(".")[0] || "131";
+  const seed = Number(major) || 131;
+  const order = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ][seed % 6];
+  const sep = [" ", " ", ";"];
+  const grease = `${sep[order[0]]}Not${sep[order[1]]}A${sep[order[2]]}Brand`;
+  const brands: { brand: string; version: string }[] = [];
+  brands[order[0]] = { brand: grease, version: "99" };
+  brands[order[1]] = { brand: "Chromium", version: major };
+  brands[order[2]] = { brand: "Google Chrome", version: major };
+
+  let platform = "Win32";
+  let chPlatform = "Windows";
+  let platformVersion = "10.0.0";
+  let architecture = "x86";
+  let model = "";
+  let mobile = false;
+
+  if (userAgent.includes("Mac OS X")) {
+    platform = "MacIntel";
+    chPlatform = "macOS";
+    const macMatch = userAgent.match(/Mac OS X ([\d_]+)/);
+    platformVersion = macMatch ? macMatch[1].replace(/_/g, ".") : "10.15.7";
+  } else if (userAgent.includes("Android")) {
+    platform = "Android";
+    chPlatform = "Android";
+    const androidMatch = userAgent.match(/Android ([\d.]+)/);
+    platformVersion = androidMatch ? androidMatch[1] : "13";
+    const modelMatch = userAgent.match(/Android.*?;\s([^)]+)/);
+    model = modelMatch ? modelMatch[1] : "";
+    architecture = "";
+    mobile = true;
+  } else if (userAgent.includes("Linux")) {
+    platform = "Linux x86_64";
+    chPlatform = "Linux";
+    platformVersion = "";
+  } else {
+    const winMatch = userAgent.match(/Windows NT ([\d.]+)/);
+    if (winMatch) {
+      platformVersion = winMatch[1] === "10.0" ? "10.0.0" : winMatch[1];
+    }
+  }
+
+  const trimmedLocale = (locale || "en-US").trim() || "en-US";
+  const baseLang = trimmedLocale.split("-")[0];
+  const acceptLanguage = baseLang && baseLang !== trimmedLocale ? `${trimmedLocale},${baseLang}` : `${trimmedLocale},en`;
+
+  return {
+    userAgent,
+    acceptLanguage,
+    platform,
+    userAgentMetadata: {
+      brands,
+      fullVersion,
+      platform: chPlatform,
+      platformVersion,
+      architecture,
+      model,
+      mobile,
+    },
+  };
 }

@@ -6,6 +6,7 @@ import { randomUUID } from "crypto";
 import { getSessionPage, saveSessionState, getSessionContext, markNeedsReauth } from "@/lib/linkedin/session";
 import { AccountPausedError, ProxyUnavailableError, SessionExpiredError, gotoLinkedin } from "@/lib/linkedin/navigation";
 import { PROXY_RETRY_MINUTES, holdForProxy, proxyHeldUntil } from "@/lib/linkedin/proxy-hold";
+import { BROWSER_FAILURE_HOLD_MINUTES, browserFailureHeldUntil, holdForBrowserFailures } from "@/lib/linkedin/browser-failure-hold";
 import { endUnreachableHandovers, nearestGate, recordGateOutcome, releaseEmailTrack, runEffects, seededWeightedPick, withStepWindow } from "@/lib/outreach/gates";
 import { gateOnStep, type StoredGate } from "@/lib/outreach/publish";
 import { visitProfile } from "@/lib/linkedin/visit";
@@ -72,6 +73,12 @@ const STEP_RETRY_DELAYS_MIN = [30, 180];
 // Delay between profiles (seconds)
 const PROFILE_DELAY_MIN = 8;
 const PROFILE_DELAY_MAX = 20;
+// Generic LinkedIn browser failures in a row (a page that timed out, a context destroyed
+// by a navigation, a profile that never rendered) before the account is held. One bad
+// page is a retry; five in a row is a sick session, and walking the whole due list at
+// 8–20 seconds a contact is what gets an account flagged. Recognised failures (signed
+// out, proxy down, weekly limit) have their own holds and never reach this counter.
+const BROWSER_FAILURE_LIMIT = 5;
 // Poll interval (ms)
 const POLL_INTERVAL_MS = 30_000;
 
@@ -815,9 +822,11 @@ async function ensureApolloEnriched(db: ReturnType<typeof getDb>, target: Target
 /**
  * `session-expired` and `account-held` both tell the tick to stop sending this account's
  * LinkedIn work for now: the first because LinkedIn signed it out, the second because it
- * was paused mid-pass or its proxy stopped answering.
+ * was paused mid-pass or its proxy stopped answering. `browser-error` is a LinkedIn step
+ * that failed for no recognised reason — the tick counts those per account and holds the
+ * account when they run into each other (see BROWSER_FAILURE_LIMIT).
  */
-type StepResult = "done" | "session-expired" | "account-held";
+type StepResult = "done" | "session-expired" | "account-held" | "browser-error";
 
 /** Steps that drive the LinkedIn browser session, as opposed to a database-only step. */
 function isLinkedinBrowserStep(step: WorkflowStep): boolean {
@@ -1670,10 +1679,11 @@ async function executeStep(
       db.prepare("UPDATE run_profile_tracks SET attempts = attempts + 1, next_step_at = ? WHERE id = ?")
         .run(new Date(Date.now() + delayMin * 60_000).toISOString(), tr.id);
       log(db, runId, target.id, "warn", `Error on ${name}: ${msg.split("\n")[0]} — retrying in ${delayMin} min (attempt ${tr.attempts + 1} of ${STEP_RETRY_DELAYS_MIN.length + 1} failed)`);
-      return "done";
+      return "browser-error";
     }
     log(db, runId, target.id, "error", `Error on ${name}: ${msg}`);
     trFail(db, tr, msg);
+    return isLinkedinBrowserStep(step) ? "browser-error" : "done";
   }
   return "done";
 }
@@ -1772,6 +1782,29 @@ function holdAccountForProxy(db: ReturnType<typeof getDb>, accountId: string, ru
       title: `The proxy for ${account.name} is not answering`,
       body: "LinkedIn steps for this account are waiting. Nothing is sent without the proxy, so check it with your provider.",
       link: "/linkedin-accounts", dedupeKey: `linkedin-proxy:${accountId}:${new Date().toISOString().slice(0, 10)}`,
+    });
+  }
+}
+
+/**
+ * LinkedIn browser steps are failing for no recognised reason, one after another.
+ * The session may be sick in a way the signed-out check cannot see (a challenge page,
+ * a loop LinkedIn serves instead of the profile), and the per-contact retry alone
+ * would walk the whole due list at a few profiles a minute. Hold the account, not
+ * the contacts: every failing contact keeps its own retry slot, the rest of the
+ * queue stays due and untouched, and the account is tried again after the hold.
+ */
+function holdAccountForBrowserFailures(db: ReturnType<typeof getDb>, accountId: string, runId: string, detail: string): void {
+  const account = db.prepare("SELECT workspace_id, name FROM accounts WHERE id = ?").get(accountId) as { workspace_id: string | null; name: string } | undefined;
+  db.prepare("UPDATE accounts SET session_error = ? WHERE id = ?").run(detail.slice(0, 300), accountId);
+  holdForBrowserFailures(accountId);
+  log(db, runId, null, "error", `LinkedIn browser steps are failing repeatedly on this account (${BROWSER_FAILURE_LIMIT} in a row) — its LinkedIn steps are on hold for ${BROWSER_FAILURE_HOLD_MINUTES} minutes. No contact was failed by the hold; check the account on the LinkedIn accounts page.`);
+  if (account?.workspace_id) {
+    notify({
+      workspaceId: account.workspace_id, kind: "linkedin.browser_failures", tone: "bad",
+      title: `LinkedIn steps keep failing on ${account.name}`,
+      body: `Its last ${BROWSER_FAILURE_LIMIT} LinkedIn steps failed for no recognised reason, so its LinkedIn steps are paused for ${BROWSER_FAILURE_HOLD_MINUTES} minutes. Its contacts keep their retry times; check the account on the LinkedIn accounts page.`,
+      link: "/linkedin-accounts", dedupeKey: `linkedin-browser-failures:${accountId}:${new Date().toISOString().slice(0, 10)}`,
     });
   }
 }
@@ -1954,6 +1987,8 @@ async function linkedinLoop(): Promise<void> {
  */
 export async function sendQueuedLinkedinMessages(db: ReturnType<typeof getDb>, opts: { pace?: boolean } = {}): Promise<void> {
   for (const accountId of accountsWithQueuedMessages(db)) {
+    // Held after repeated browser failures: a queued reply waits with everything else.
+    if (browserFailureHeldUntil(accountId) !== null) continue;
     const waiting = nextQueuedMessages(db, accountId);
     for (const [index, message] of waiting.entries()) {
       // A short breath between two messages from the same account, as a person would take.
@@ -1985,6 +2020,8 @@ export async function syncDueInboxes(db: ReturnType<typeof getDb>): Promise<void
   for (const account of accounts) {
     if (!inboxSyncDue(db, account.id)) continue;
     if (!account.inbox_sync_requested_at && !isWithinSchedule(account)) continue;
+    // Held after repeated browser failures: the read stays due instead of knocking again.
+    if (browserFailureHeldUntil(account.id) !== null) continue;
     await guard(`LinkedIn inbox read (${account.id})`, REPLY_SYNC_TIMEOUT_MS, async () => {
       const read = await syncLinkedinInbox(account.id);
       if (read.signedOut) {
@@ -2004,6 +2041,11 @@ export async function syncDueInboxes(db: ReturnType<typeof getDb>): Promise<void
 // Earliest time each account's next clean-up withdrawal may happen. Kept in memory: after a
 // restart one simply happens sooner than it would have.
 const nextCleanupAt = new Map<string, number>();
+
+// Unrecognised LinkedIn browser failures in a row, per account, across ticks. Kept in
+// memory like the clean-up gap: after a restart the count starts again, and an account
+// that is still sick is held again within BROWSER_FAILURE_LIMIT profiles.
+const consecutiveBrowserFailures = new Map<string, number>();
 
 /**
  * One pass of the stale-invitation clean-up: at most ONE withdrawal per account.
@@ -2032,6 +2074,7 @@ export async function cleanUpStaleInvitations(db: ReturnType<typeof getDb>, opts
 
   for (const account of accounts) {
     if (!isWithinSchedule(account)) continue;
+    if (browserFailureHeldUntil(account.id) !== null) continue;
     if (opts.pace !== false && (nextCleanupAt.get(account.id) ?? 0) > Date.now()) continue;
     if (countWithdrawalsToday(db, account.id, account.timezone) >= withdrawLimit(account)) continue;
     if (withdrawalsOnHold(db, account.id, account.timezone)) continue;
@@ -2170,6 +2213,10 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
   // An account whose proxy did not answer waits its half hour the same way.
   const proxyHeld = new Set<string>([...signedIn].filter((id) => proxyHeldUntil(id) !== null));
   for (const id of proxyHeld) signedIn.delete(id);
+  // An account held for repeated unrecognised browser failures waits the same way:
+  // nothing is started on it and its due steps stay due until the hold runs out.
+  const failureHeld = new Set<string>([...signedIn].filter((id) => browserFailureHeldUntil(id) !== null));
+  for (const id of failureHeld) signedIn.delete(id);
   for (const id of reportedSignedOut) if (signedIn.has(id)) reportedSignedOut.delete(id);
 
   // Daily sync: stamp accepted connections from invitation manager (once per 23h per account).
@@ -2530,7 +2577,9 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
           ? `[runner] LinkedIn account ${tr.account_id} is paused — holding its LinkedIn steps until it is resumed`
           : proxyHeld.has(tr.account_id)
             ? `[runner] LinkedIn account ${tr.account_id} is waiting for its proxy — holding its LinkedIn steps until it is tried again`
-            : `[runner] LinkedIn account ${tr.account_id} is signed out — holding its LinkedIn steps until it is re-authenticated`);
+            : failureHeld.has(tr.account_id)
+              ? `[runner] LinkedIn account ${tr.account_id} is held after repeated browser failures — holding its LinkedIn steps until it is tried again`
+              : `[runner] LinkedIn account ${tr.account_id} is signed out — holding its LinkedIn steps until it is re-authenticated`);
       }
       continue;
     }
@@ -2727,6 +2776,20 @@ export async function tick(db: ReturnType<typeof getDb>, opts: { pace?: boolean 
       (err) => log(db, tr.run_id, tr.target_id, "error", `Step aborted: ${err.message}`),
     );
     if (outcome.result === "session-expired" || outcome.result === "account-held") signedIn.delete(tr.account_id);
+    if (outcome.result === "browser-error") {
+      const failures = (consecutiveBrowserFailures.get(tr.account_id) ?? 0) + 1;
+      if (failures >= BROWSER_FAILURE_LIMIT) {
+        consecutiveBrowserFailures.delete(tr.account_id);
+        signedIn.delete(tr.account_id);
+        holdAccountForBrowserFailures(db, tr.account_id, tr.run_id, `LinkedIn browser steps failed ${failures} times in a row`);
+      } else {
+        consecutiveBrowserFailures.set(tr.account_id, failures);
+      }
+    } else if (outcome.result === "done" && usesBrowser.get(tr.id)) {
+      // A browser step that worked breaks the run: the session is fine, whatever
+      // those contacts' individual outcomes were.
+      consecutiveBrowserFailures.delete(tr.account_id);
+    }
     // Progress through a long tick is liveness too — without this the indicator flags a
     // runner that is working hard through a backlog.
     executed += 1;
