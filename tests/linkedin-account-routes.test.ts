@@ -482,6 +482,29 @@ describe("connecting an account", () => {
     expect(storedContext(saved.session_context_json as string)).toEqual(BUILT_IN);
   });
 
+  it("stores cookie JSON and browser session_context overrides when provided", async () => {
+    const w = workspace();
+    const id = w.account();
+    check.mockResolvedValue({ signedIn: true, detail: null });
+    const res = await w.call(authenticateHandler, "POST", {
+      id,
+      body: {
+        cookies: [
+          { name: "li_at", value: "tok", domain: ".www.linkedin.com", httpOnly: true },
+          { name: "bscookie", value: "bs", domain: ".www.linkedin.com", httpOnly: true },
+        ],
+        session_context: { userAgent: "CustomUA/1.0", locale: "en-IN", timezoneId: "Asia/Calcutta" },
+      },
+    });
+    expect(res.body).toEqual({ ok: true, verified: true });
+    const saved = row(id);
+    expect(storedContext(saved.session_context_json as string)).toMatchObject({
+      userAgent: "CustomUA/1.0",
+      locale: "en-IN",
+      timezoneId: "Asia/Calcutta",
+    });
+  });
+
   it("refuses a session LinkedIn does not accept", async () => {
     const w = workspace();
     const id = w.account();

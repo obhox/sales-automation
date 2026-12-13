@@ -17,7 +17,7 @@ export async function visitProfile(page: Page, linkedinUrl: string): Promise<voi
   const card = await waitForProfileCard(page);
   if (!card.found) {
     throwIfSignedOut(page);
-    throw new Error(`LinkedIn profile did not load (${card.reason ?? "unknown"})`);
+    throw new Error(`LinkedIn profile did not load (${card.reason ?? "unknown"}) at ${page.url()}`);
   }
   // Dwell like a reader would rather than leaving the instant the page paints.
   await page.waitForTimeout(3000 + Math.random() * 2000);

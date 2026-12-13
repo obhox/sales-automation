@@ -26,6 +26,7 @@
  * app, so the thread reader does use its `msg-*` classes.
  */
 import type { Page } from "playwright";
+import { throwIfSignedOut } from "@/lib/linkedin/navigation";
 
 export type Relation = "connected" | "pending" | "connectable" | "unknown";
 
@@ -419,6 +420,12 @@ export const readAccountStats = (page: Page) => read<AccountStats>(page, "stats"
  * LinkedIn renders these surfaces after `domcontentloaded`, at no fixed delay, so a fixed
  * sleep either wastes time or reads a half-built page.
  */
+const NAVIGATION_RESET = /Execution context was destroyed|Cannot find context with specified id|Frame was detached/i;
+
+function isNavigationReset(error: unknown): boolean {
+  return NAVIGATION_RESET.test(error instanceof Error ? error.message : String(error));
+}
+
 export async function pollUntil<T>(
   page: Page,
   readOnce: (page: Page) => Promise<T>,
@@ -427,12 +434,29 @@ export async function pollUntil<T>(
   intervalMs = 400,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
-  let value = await readOnce(page);
-  while (!done(value) && Date.now() < deadline) {
+  const readSafe = async (): Promise<{ ok: true; value: T } | { ok: false; err: unknown }> => {
+    try {
+      return { ok: true, value: await readOnce(page) };
+    } catch (err) {
+      if (!isNavigationReset(err)) throw err;
+      if (typeof page.waitForLoadState === "function") {
+        await page.waitForLoadState("domcontentloaded", { timeout: Math.min(3_000, Math.max(250, deadline - Date.now())) }).catch(() => {});
+      }
+      if (typeof page.url === "function") throwIfSignedOut(page);
+      return { ok: false, err };
+    }
+  };
+
+  let attempt = await readSafe();
+  while ((!attempt.ok || !done(attempt.value)) && Date.now() < deadline) {
     await page.waitForTimeout(intervalMs);
-    value = await readOnce(page);
+    attempt = await readSafe();
   }
-  return value;
+  if (!attempt.ok) {
+    if (typeof page.url === "function") throwIfSignedOut(page);
+    throw attempt.err;
+  }
+  return attempt.value;
 }
 
 /** The profile's top card once its action row has rendered. A top card without a

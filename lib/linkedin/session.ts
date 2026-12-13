@@ -7,11 +7,17 @@ import { getDb } from "@/lib/db";
 import { encryptSecret, decryptSecret } from "@/lib/crypto";
 import { AccountPausedError, SessionExpiredError, isProxyFailure } from "@/lib/linkedin/navigation";
 import { releaseProxyHold } from "@/lib/linkedin/proxy-hold";
-import { contextForNewSession, playwrightOptions, storedContext, type SessionContextRecord } from "@/lib/linkedin/session-context";
+import { releaseBrowserFailureHold } from "@/lib/linkedin/browser-failure-hold";
+import { buildUserAgentOverride, contextForNewSession, playwrightOptions, storedContext, type SessionContextOverrides, type SessionContextRecord } from "@/lib/linkedin/session-context";
 
 export { AccountPausedError, ProxyUnavailableError, SessionExpiredError, gotoLinkedin, throwIfSignedOut } from "@/lib/linkedin/navigation";
 
-chromium.use(StealthPlugin());
+// Disable Stealth's hardcoded user-agent-override because it ignores Playwright's context
+// userAgent on Linux and rewrites every session to Win32 + the container's Chromium version.
+// We apply Network.setUserAgentOverride per context from the stored SessionContextRecord instead.
+const stealth = StealthPlugin();
+stealth.enabledEvasions.delete("user-agent-override");
+chromium.use(stealth);
 
 let browser: Browser | null = null;
 const contexts: Map<string, BrowserContext> = new Map();
@@ -36,6 +42,42 @@ function contextOptions(record: SessionContextRecord, storageState?: object) {
   const options = playwrightOptions(record, storageState, value => decryptSecret(value));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return { ...options, storageState: options.storageState as any };
+}
+
+const appliedUaOverrides = new WeakMap<Page, Promise<void>>();
+
+function applyPageUserAgentOverride(ctx: BrowserContext, page: Page, record: SessionContextRecord): Promise<void> {
+  const existing = appliedUaOverrides.get(page);
+  if (existing) return existing;
+  const task = (async () => {
+    try {
+      const cdp = await ctx.newCDPSession(page);
+      await cdp.send("Network.setUserAgentOverride", buildUserAgentOverride(record.userAgent, record.locale));
+    } catch {
+      // Non-Chromium or test mock context; Playwright's context userAgent still applies.
+    }
+  })();
+  appliedUaOverrides.set(page, task);
+  return task;
+}
+
+async function openContextWithRecord(
+  b: Browser,
+  record: SessionContextRecord,
+  storageState?: object,
+  extra?: { viewport?: { width: number; height: number } },
+): Promise<BrowserContext> {
+  const ctx = await b.newContext({ ...contextOptions(record, storageState), ...(extra ?? {}) });
+  ctx.on("page", page => {
+    void applyPageUserAgentOverride(ctx, page, record);
+  });
+  return ctx;
+}
+
+async function newPageWithRecord(ctx: BrowserContext, record: SessionContextRecord): Promise<Page> {
+  const page = await ctx.newPage();
+  await applyPageUserAgentOverride(ctx, page, record);
+  return page;
 }
 
 async function getBrowser(headless = HEADLESS): Promise<Browser> {
@@ -90,7 +132,8 @@ async function getOrCreateContext(accountId: string): Promise<BrowserContext> {
     if (!storageState) throw new SessionExpiredError("no stored LinkedIn session");
 
     const b = await getBrowser();
-    const ctx = await b.newContext(contextOptions(storedContext(account.session_context_json), storageState));
+    const record = storedContext(account.session_context_json);
+    const ctx = await openContextWithRecord(b, record, storageState);
 
     // Auto-evict from map when context closes for any reason (crash, session expiry, etc.)
     ctx.on("close", () => { if (contexts.get(accountId) === ctx) contexts.delete(accountId); });
@@ -115,16 +158,21 @@ export async function getSessionContext(accountId: string): Promise<BrowserConte
 
 /** Returns a new Page from the account's browser context */
 export async function getSessionPage(accountId: string): Promise<Page> {
+  const db = getDb();
+  const row = db.prepare("SELECT session_context_json FROM accounts WHERE id = ?").get(accountId) as
+    | { session_context_json: string | null }
+    | undefined;
+  const record = storedContext(row?.session_context_json ?? null);
   const ctx = await getOrCreateContext(accountId);
   try {
-    return await ctx.newPage();
+    return await newPageWithRecord(ctx, record);
   } catch {
     // B2: context was dead — CLOSE it before recreating so its underlying
     // browser process isn't left orphaned, then retry once with a fresh one.
     try { await ctx.close(); } catch { /* already gone */ }
     contexts.delete(accountId);
     const freshCtx = await getOrCreateContext(accountId);
-    return freshCtx.newPage();
+    return newPageWithRecord(freshCtx, record);
   }
 }
 
@@ -194,11 +242,11 @@ export async function disconnectAccount(accountId: string): Promise<void> {
 }
 
 /** The browser settings a new sign-in for this account must be created with. */
-export function newSessionContext(accountId: string): SessionContextRecord {
+export function newSessionContext(accountId: string, overrides?: SessionContextOverrides): SessionContextRecord {
   const row = getDb().prepare("SELECT proxy_url, proxy_username, proxy_password, timezone FROM accounts WHERE id = ?").get(accountId) as
     | { proxy_url: string | null; proxy_username: string | null; proxy_password: string | null; timezone: string | null }
     | undefined;
-  return contextForNewSession(row ?? {});
+  return contextForNewSession(row ?? {}, overrides);
 }
 
 /**
@@ -207,6 +255,7 @@ export function newSessionContext(accountId: string): SessionContextRecord {
  */
 export function recordSignedIn(accountId: string, storageState: object, method: "login" | "cookie", record: SessionContextRecord): void {
   releaseProxyHold(accountId);
+  releaseBrowserFailureHold(accountId);
   getDb().prepare(
     `UPDATE accounts SET cookies_json = ?, is_authenticated = 1, auth_method = ?, session_state = 'healthy', session_error = NULL,
        session_changed_at = datetime('now'), session_context_json = ?,
@@ -246,9 +295,9 @@ export async function authenticateAccount(accountId: string): Promise<void> {
     // The same settings the runner will later use this session with, except for a window
     // size a person can work in.
     const record = newSessionContext(accountId);
-    const ctx = await visibleBrowser.newContext({ ...contextOptions(record), viewport: { width: 1440, height: 900 } });
+    const ctx = await openContextWithRecord(visibleBrowser, record, undefined, { viewport: { width: 1440, height: 900 } });
 
-    const page = await ctx.newPage();
+    const page = await newPageWithRecord(ctx, record);
     await page.goto("https://www.linkedin.com/login");
 
     // Pre-fill email to save the user a step
@@ -419,8 +468,8 @@ export async function startHeadlessLogin(
   // Created with the account's proxy if it has one. The same record is stored with the
   // session when the sign-in succeeds, so the runner opens it identically.
   const record = newSessionContext(accountId);
-  const ctx = await b.newContext(contextOptions(record));
-  const page = await ctx.newPage();
+  const ctx = await openContextWithRecord(b, record);
+  const page = await newPageWithRecord(ctx, record);
   try {
     await page.goto("https://www.linkedin.com/login", { waitUntil: "domcontentloaded", timeout: 30_000 });
     // LinkedIn's React login page uses dynamic ids — target by type+visibility
@@ -466,7 +515,34 @@ export async function submitLoginChallenge(accountId: string, code: string): Pro
   const { ctx, page } = p;
   try {
     const pin = page.locator(PIN_SELECTOR).first();
-    await pin.waitFor({ state: "visible", timeout: 15_000 });
+    try {
+      await pin.waitFor({ state: "visible", timeout: 15_000 });
+    } catch {
+      // The code box is gone. That is not automatically a failed sign-in: the
+      // previous submit may have been accepted and the page only just finished
+      // navigating, or LinkedIn swapped the code box for another challenge.
+      // Classify where the sign-in actually is and keep it alive, instead of
+      // dropping a login that may already have succeeded.
+      const result = await classifyLoginState(page);
+      console.log(`[login] verify account=${accountId} -> ${result.status}${"kind" in result ? "/" + result.kind : ""} url=${page.url()} (no code box)`);
+      if (result.status === "authenticated") {
+        await persistLogin(accountId, ctx, p.record, page);
+        await clearPendingLogin(accountId);
+        return result;
+      }
+      if (result.status === "challenge" && result.kind !== "captcha") {
+        p.createdAt = Date.now(); // keep the session alive for another step
+        return withExpiry(result, p);
+      }
+      if (result.status === "error" && /linkedin\.com\/(login|checkpoint)/.test(page.url())) {
+        // Still on a LinkedIn sign-in page we cannot classify further — keep
+        // the held sign-in so a fresh code can be requested and tried.
+        p.createdAt = Date.now();
+        return withExpiry({ status: "challenge", kind: "unknown", message: "LinkedIn is still on its sign-in page and the code box is not showing. Ask for a new code, then enter it." }, p);
+      }
+      await clearPendingLogin(accountId);
+      return result;
+    }
     await pin.fill(code);
     await Promise.all([
       page.waitForLoadState("domcontentloaded").catch(() => {}),
@@ -489,6 +565,15 @@ export async function submitLoginChallenge(accountId: string, code: string): Pro
       ? result
       : { status: "error", message: "Code rejected or login failed." };
   } catch (e) {
+    // A navigation that finished under us (an accepted code landing on the
+    // feed while the fill raced it) must not throw the sign-in away.
+    if (/\/feed\/|linkedin\.com\/sales\//.test(page.url())) {
+      try {
+        await persistLogin(accountId, ctx, p.record, page);
+        await clearPendingLogin(accountId);
+        return { status: "authenticated" };
+      } catch { /* fall through to the error below */ }
+    }
     await clearPendingLogin(accountId);
     return { status: "error", message: (e as Error).message };
   }
