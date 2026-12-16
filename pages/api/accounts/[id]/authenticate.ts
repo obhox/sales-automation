@@ -30,14 +30,15 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
   }
 
-  // Build Playwright-compatible storageState
-  const storageState = {
+  // Build Playwright-compatible storageState, each cookie on the domain LinkedIn uses for it
+  const { withLinkedinCookieDomains } = await import("@/lib/linkedin/session-context");
+  const storageState = withLinkedinCookieDomains({
     cookies: [
       { name: "li_at", value: li_at.trim(), domain: ".linkedin.com", path: "/", httpOnly: true, secure: true, sameSite: "None" as const },
       ...extraCookies.filter((c) => c.name !== "li_at"),
     ],
     origins: [],
-  };
+  });
 
   // Stored with the browser settings it will be used under (the account's proxy, if it has
   // one), and any open browser dropped so the next use starts from these cookies.

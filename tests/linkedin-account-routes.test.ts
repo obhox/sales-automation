@@ -20,7 +20,7 @@ import disconnectHandler from "@/pages/api/accounts/[id]/disconnect";
 import { checkLinkedinSession } from "@/lib/linkedin/health";
 import { AccountPausedError, ProxyUnavailableError, SessionExpiredError, isProxyFailure } from "@/lib/linkedin/navigation";
 import { disconnectAccount, getSessionPage, markNeedsReauth, newSessionContext, recordSignedIn } from "@/lib/linkedin/session";
-import { BUILT_IN, contextForNewSession, normaliseProxyUrl, playwrightOptions, proxyProblem, storedContext } from "@/lib/linkedin/session-context";
+import { BUILT_IN, contextForNewSession, normaliseProxyUrl, playwrightOptions, proxyProblem, storedContext, withLinkedinCookieDomains } from "@/lib/linkedin/session-context";
 import { holdForProxy, proxyHeldUntil, releaseProxyHold, PROXY_RETRY_MINUTES } from "@/lib/linkedin/proxy-hold";
 import { DEFAULT_PRESET, accountSettingsProblem, getLinkedinPreset } from "@/lib/linkedin/account-settings";
 import { linkedinAccountView, type LinkedinAccountsOverview } from "@/lib/linkedin/account-list";
@@ -125,6 +125,44 @@ describe("the browser settings a session is tied to", () => {
       timezoneId: "America/New_York",
       permissions: ["clipboard-read", "clipboard-write"],
     });
+  });
+
+  it("put a misplaced session cookie on the domain LinkedIn can delete it from", () => {
+    // Left on .linkedin.com, LinkedIn's "delete li_at" never matches it: ERR_TOO_MANY_REDIRECTS.
+    const stored = {
+      cookies: [
+        { name: "li_at", value: "pasted", domain: ".linkedin.com", path: "/" },
+        { name: "JSESSIONID", value: "ajax:1", domain: ".linkedin.com", path: "/" },
+        { name: "bscookie", value: "b", domain: ".linkedin.com", path: "/" },
+        { name: "lang", value: "v=2", domain: ".linkedin.com", path: "/" },
+      ],
+      origins: [],
+    };
+    expect(withLinkedinCookieDomains(stored).cookies.map(({ name, domain }) => [name, domain])).toEqual([
+      ["li_at", ".www.linkedin.com"],
+      ["JSESSIONID", ".www.linkedin.com"],
+      ["bscookie", ".www.linkedin.com"],
+      ["lang", ".linkedin.com"],
+    ]);
+    expect(stored.cookies[0].domain).toBe(".linkedin.com");
+  });
+
+  it("keep LinkedIn's own copy of a cookie that was also stored misplaced", () => {
+    const stored = {
+      cookies: [
+        { name: "JSESSIONID", value: "pasted", domain: ".linkedin.com", path: "/" },
+        { name: "JSESSIONID", value: "from-linkedin", domain: ".www.linkedin.com", path: "/" },
+      ],
+      origins: [],
+    };
+    expect(withLinkedinCookieDomains(stored).cookies).toEqual([stored.cookies[1]]);
+  });
+
+  it("leave a session alone when its cookies are already where they belong", () => {
+    const stored = { cookies: [{ name: "li_at", value: "x", domain: ".www.linkedin.com", path: "/" }], origins: [] };
+    expect(withLinkedinCookieDomains(stored)).toBe(stored);
+    const empty = {};
+    expect(withLinkedinCookieDomains(empty)).toBe(empty);
   });
 
   it("accept a proxy address only in a form that can be used", () => {
@@ -476,8 +514,8 @@ describe("connecting an account", () => {
     expect(check).toHaveBeenCalledWith(id, { quiet: true });
     const saved = row(id);
     expect(saved).toMatchObject({ is_authenticated: 1, auth_method: "cookie", session_state: "healthy" });
-    const state = JSON.parse(decryptSecret(saved.cookies_json as string)!) as { cookies: Array<{ name: string; value: string }> };
-    expect(state.cookies.map((cookie) => cookie.name)).toEqual(["li_at", "JSESSIONID", "lang"]);
+    const state = JSON.parse(decryptSecret(saved.cookies_json as string)!) as { cookies: Array<{ name: string; value: string; domain: string }> };
+    expect(state.cookies.map((cookie) => [cookie.name, cookie.domain])).toEqual([["li_at", ".www.linkedin.com"], ["JSESSIONID", ".www.linkedin.com"], ["lang", ".linkedin.com"]]);
     expect(state.cookies[0].value).toBe("pasted-value");
     expect(storedContext(saved.session_context_json as string)).toEqual(BUILT_IN);
   });
