@@ -7,6 +7,7 @@ import { getDb } from "@/lib/db";
 import { encryptSecret, decryptSecret } from "@/lib/crypto";
 import { AccountPausedError, SessionExpiredError, isProxyFailure } from "@/lib/linkedin/navigation";
 import { releaseProxyHold } from "@/lib/linkedin/proxy-hold";
+import { pageLines, waitUntilListening, whatAppeared } from "@/lib/linkedin/login-page";
 import { contextForNewSession, playwrightOptions, storedContext, withLinkedinCookieDomains, type SessionContextRecord } from "@/lib/linkedin/session-context";
 
 export { AccountPausedError, ProxyUnavailableError, SessionExpiredError, gotoLinkedin, throwIfSignedOut } from "@/lib/linkedin/navigation";
@@ -427,16 +428,24 @@ export async function startHeadlessLogin(
     // (old #username/#password kept as a fallback for the legacy layout).
     const emailInput = page.locator("input#username, input[type='email']:visible").first();
     await emailInput.waitFor({ state: "visible", timeout: 20_000 });
+    // The fields are on screen before the page can submit them.
+    const listening = await waitUntilListening(emailInput);
     await emailInput.fill(email);
     const passwordInput = page.locator("input#password, input[type='password']:visible").first();
     await passwordInput.fill(password);
+    const before = await pageLines(page);
     await Promise.all([
       page.waitForLoadState("domcontentloaded").catch(() => {}),
       passwordInput.press("Enter"),
     ]);
 
-    const result = await classifyLoginState(page);
-    console.log(`[login] start account=${accountId} -> ${result.status}${"kind" in result ? "/" + result.kind : ""} url=${page.url()}`);
+    let result = await classifyLoginState(page);
+    if (result.status === "error" && result.message.startsWith("Login did not complete")) {
+      const said = whatAppeared(before, await pageLines(page));
+      if (said) result = { status: "error", message: `Login did not complete. LinkedIn says: ${said}` };
+      else if (!listening) result = { status: "error", message: "LinkedIn's sign-in page did not finish loading, so the sign-in was not sent. Try again in a minute." };
+    }
+    console.log(`[login] start account=${accountId} -> ${result.status}${"kind" in result ? "/" + result.kind : ""} url=${page.url()}${result.status === "error" ? ` message=${result.message}` : ""}`);
     if (result.status === "authenticated") {
       await persistLogin(accountId, ctx, record, page);
       await ctx.close();

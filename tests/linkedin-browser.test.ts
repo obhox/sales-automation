@@ -23,6 +23,7 @@ import { NoPendingInviteError, WithdrawUnconfirmedError, withdrawInvitation } fr
 import { visitProfile } from "@/lib/linkedin/visit";
 import { SessionExpiredError } from "@/lib/linkedin/navigation";
 import { readProfileCard, readWithdrawDialog } from "@/lib/linkedin/dom";
+import { pageLines, waitUntilListening, whatAppeared } from "@/lib/linkedin/login-page";
 
 const enabled = process.env.LINKEDIN_BROWSER_TESTS === "1"
   && (() => { try { return fs.existsSync(chromium.executablePath()); } catch { return false; } })();
@@ -449,5 +450,51 @@ describe.skipIf(!enabled)("LinkedIn steps in a real browser", () => {
       site.signedOut = true;
       await expect(visitProfile(page, PROFILE)).rejects.toBeInstanceOf(SessionExpiredError);
     }, 60_000);
+  });
+});
+
+describe.runIf(enabled)("LinkedIn's login page", () => {
+  let loginBrowser: Browser;
+  let page: Page;
+
+  beforeAll(async () => { loginBrowser = await chromium.launch(); });
+  afterAll(async () => { await loginBrowser?.close(); });
+  beforeEach(async () => {
+    await page?.close();
+    page = await loginBrowser.newPage();
+  });
+
+  // As served in December 2026: fields drawn straight away, no <form>, handlers attached by script later.
+  const fields = `<h1>Sign in</h1><input type="email" aria-label="Email"><input type="password" aria-label="Password"><p id="says"></p>`;
+  const attachAfter = (ms: number) => `<script>setTimeout(() => {
+    for (const input of document.querySelectorAll("input")) {
+      input["__reactProps$test"] = {};
+      input.addEventListener("keydown", e => { if (e.key === "Enter") document.querySelector("#says").textContent = "Please enter a password."; });
+    }
+  }, ${ms})</script>`;
+
+  it("swallows an Enter pressed before its scripts have attached", async () => {
+    await page.setContent(fields + attachAfter(1500));
+    await page.press("input[type=password]", "Enter");
+    await page.waitForTimeout(2000);
+    expect(await page.textContent("#says")).toBe("");
+  });
+
+  it("hears the Enter once waited for, and what it answers can be read back", async () => {
+    await page.setContent(fields + attachAfter(1500));
+    expect(await waitUntilListening(page.locator("input[type=email]"), 10_000)).toBe(true);
+    const before = await pageLines(page);
+    await page.press("input[type=password]", "Enter");
+    expect(whatAppeared(before, await pageLines(page))).toBe("Please enter a password.");
+  });
+
+  it("does not wait on the older login page, which is a plain form", async () => {
+    await page.setContent(`<form action="/checkpoint/lg/login-submit"><input id="username"></form>`);
+    expect(await waitUntilListening(page.locator("#username"), 500)).toBe(true);
+  });
+
+  it("gives up on a page whose scripts never arrive", async () => {
+    await page.setContent(fields);
+    expect(await waitUntilListening(page.locator("input[type=email]"), 800)).toBe(false);
   });
 });
