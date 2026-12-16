@@ -106,6 +106,38 @@ export function storedContext(json: string | null | undefined): SessionContextRe
   }
 }
 
+// The cookies LinkedIn scopes to www rather than to the whole site.
+const WWW_COOKIES = new Set(["li_at", "JSESSIONID", "bscookie"]);
+const SITE_DOMAIN = ".linkedin.com";
+const WWW_DOMAIN = ".www.linkedin.com";
+
+/**
+ * Put each LinkedIn cookie on the domain LinkedIn itself sets it on.
+ *
+ * A browser only replaces or deletes a cookie when name, domain and path all match. A
+ * pasted `li_at` used to be stored on `.linkedin.com`, so when LinkedIn answered
+ * "delete li_at on .www.linkedin.com, try again" nothing was deleted and the retry was
+ * identical: every page ended in ERR_TOO_MANY_REDIRECTS, and a dead session was never
+ * recognised as one. Sessions saved that way are corrected as they are opened. Where
+ * LinkedIn has since set its own copy next to the misplaced one, its copy wins.
+ */
+export function withLinkedinCookieDomains<T extends object>(storageState: T): T {
+  const { cookies } = storageState as { cookies?: unknown };
+  if (!Array.isArray(cookies)) return storageState;
+  type Cookie = { name: string; domain: string; path: string };
+  const list = cookies as Cookie[];
+  const misplaced = (cookie: Cookie) => cookie.domain === SITE_DOMAIN && WWW_COOKIES.has(cookie.name);
+  if (!list.some(misplaced)) return storageState;
+  return {
+    ...storageState,
+    cookies: list.flatMap((cookie) => {
+      if (!misplaced(cookie)) return [cookie];
+      const superseded = list.some((other) => other.name === cookie.name && other.domain === WWW_DOMAIN && other.path === cookie.path);
+      return superseded ? [] : [{ ...cookie, domain: WWW_DOMAIN }];
+    }),
+  };
+}
+
 export interface PlaywrightContextOptions {
   storageState?: object;
   viewport: { width: number; height: number };

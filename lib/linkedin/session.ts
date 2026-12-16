@@ -7,7 +7,7 @@ import { getDb } from "@/lib/db";
 import { encryptSecret, decryptSecret } from "@/lib/crypto";
 import { AccountPausedError, SessionExpiredError, isProxyFailure } from "@/lib/linkedin/navigation";
 import { releaseProxyHold } from "@/lib/linkedin/proxy-hold";
-import { contextForNewSession, playwrightOptions, storedContext, type SessionContextRecord } from "@/lib/linkedin/session-context";
+import { contextForNewSession, playwrightOptions, storedContext, withLinkedinCookieDomains, type SessionContextRecord } from "@/lib/linkedin/session-context";
 
 export { AccountPausedError, ProxyUnavailableError, SessionExpiredError, gotoLinkedin, throwIfSignedOut } from "@/lib/linkedin/navigation";
 
@@ -82,7 +82,7 @@ async function getOrCreateContext(accountId: string): Promise<BrowserContext> {
     let storageState: object | undefined;
     if (account.cookies_json) {
       try {
-        storageState = JSON.parse(decryptSecret(account.cookies_json)!);
+        storageState = withLinkedinCookieDomains(JSON.parse(decryptSecret(account.cookies_json)!) as object);
       } catch {
         storageState = undefined;
       }
