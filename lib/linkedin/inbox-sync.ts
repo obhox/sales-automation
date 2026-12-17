@@ -23,6 +23,7 @@ import { emitDomainEvent } from "@/lib/platform/events";
 import { classifyAndDispatch, fileLaterReply, stopAutomation } from "@/lib/community-replies";
 import { refreshForTarget } from "@/lib/conversations/rows";
 import { isLaterMessage, receiveReply } from "@/lib/conversations/store";
+import { alertOwnerOfReply } from "@/lib/email/reply-alert";
 
 type DB = DatabaseType.Database;
 
@@ -294,6 +295,8 @@ export function applyInboxPull(db: DB, accountId: string, conversations: InboxCo
   for (const reply of result.replies.filter((r) => r.fresh)) {
     const row = db.prepare("SELECT received_at, run_id FROM email_replies WHERE id = ?").get(reply.replyId) as { received_at: string; run_id: string | null };
     emitDomainEvent({ workspaceId, type: "reply.received", entityType: "target", entityId: reply.targetId, payload: { channel: "linkedin", reply_id: reply.replyId, replied_at: row.received_at, source: "inbox_sync", account_id: accountId, run_id: row.run_id } });
+    // Only a reply that is news is told to the owner by email, not one read back from history.
+    void alertOwnerOfReply(reply.replyId, db);
   }
   return result;
 }

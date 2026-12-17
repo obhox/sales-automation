@@ -14,6 +14,7 @@ import { jobIdsNamedBy } from "@/lib/email/threading";
 import { conversationsSince, isoOf, refileReplies } from "@/lib/conversations/rows";
 import { isLaterMessage, receiveReply, storeReplyAttachments } from "@/lib/conversations/store";
 import { fileLaterReply } from "@/lib/community-replies";
+import { alertOwnerOfReply } from "@/lib/email/reply-alert";
 
 const IMAP_POLL_INTERVAL_MS = 5 * 60 * 1000; // push/IDLE fallback reconciliation
 // Ceiling on one full IMAP session (connect + header scan + bounce scan). Generous:
@@ -223,7 +224,10 @@ export function captureReplyBody(
           // Filed under the contact's conversation, which a newer message opens again. One
           // from before conversations were kept here is old news and opens nothing.
           const began = conversationsSince(db);
-          receiveReply(db, replyId, { history: Boolean(began && receivedAt < began) });
+          const history = Boolean(began && receivedAt < began);
+          receiveReply(db, replyId, { history });
+          // News is told to the owner by email; a message from before conversations were kept is old news.
+          if (!history) void alertOwnerOfReply(replyId, db);
           // Files that came with it, but not the pictures a signature embeds.
           const files = (parsed.attachments ?? []).filter((file) => !file.related && file.contentDisposition !== "inline");
           if (files.length && targetRow?.workspace_id) storeReplyAttachments(db, { id: replyId, workspaceId: targetRow.workspace_id }, files);
